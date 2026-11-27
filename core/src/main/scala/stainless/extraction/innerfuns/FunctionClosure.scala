@@ -54,6 +54,11 @@ class FunctionClosure(override val s: Trees, override  val t: ast.Trees)
       case _ => false
     } (e)
 
+    def definesLocalFunction(e: Expr): Boolean = exprOps.exists {
+      case _: LetRec => true
+      case _ => false
+    } (e)
+
     // Keep captured variables ordered by their lexical definition in `fd`.
     // This is important because types of later vars may depend on earlier ones.
     lazy val definitionOrder: Map[Identifier, Int] = {
@@ -272,8 +277,10 @@ class FunctionClosure(override val s: Trees, override  val t: ast.Trees)
                 // than passed with an equality to it, which `--function-equality=none` rejects for
                 // values that contain functions. When the definition calls an enclosing function, the
                 // closed function would call it too and become mutually recursive with it, so the
-                // binding is passed as is.
-                val definition = if (callsEnclosingFunction(e)) None else Some(e)
+                // binding is passed as is. So is a binding whose definition defines a local function
+                // (such as the function of a loop in the branch of an `if`): its copy would be left
+                // out of the closed functions, and so would the calls to it.
+                val definition = if (callsEnclosingFunction(e) || definesLocalFunction(e)) None else Some(e)
                 (vd.toVariable, (tpe: Type, _: Map[s.TypeParameter, s.Type]) => tpe, definition)
               case Path.Condition(cond) if exprOps.variablesOf(cond).intersect(allVars.toOrderedSet).nonEmpty => 
                 val v = ValDef(FreshIdentifier("prop"), UnitType())
