@@ -196,9 +196,15 @@ class FunctionClosure(override val s: Trees, override  val t: ast.Trees)
       // Also contains the open and closed vars of the PC, these will be filtered out at some
       // later point when computing the relevant arguments (see `closeFd`).
       val transFree: Map[Identifier, Seq[RefinementVar[Variable]]] = {
+        // The variables bound by the path of each function, which it reconstructs itself.
+        val pathBound: Map[Identifier, Set[Variable]] =
+          nestedWithPaths.map { case (fd, path) => fd.id -> path.bindings.map(_._1.toVariable).toOrderedSet }
+
         def step(current: Map[Identifier, Set[Variable]]): Map[Identifier, Set[Variable]] = {
           nestedFuns.map { fd =>
-            val transFreeVars = (callGraph(fd.id) + fd.id).flatMap(current)
+            // The variables bound by the path of a callee are only in scope there: the callee
+            // reconstructs them, from variables that are themselves in its set.
+            val transFreeVars = callGraph(fd.id).flatMap(callee => current(callee) -- pathBound(callee)) ++ current(fd.id)
             val fdFreeVars = fd.freeVariables
             // This fns + the other fns FVs, taking into account the variables appearing in their type as well
             val fdsFreeVars = (transFreeVars ++ fdFreeVars)
