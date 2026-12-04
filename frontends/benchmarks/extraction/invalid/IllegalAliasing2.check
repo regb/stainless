@@ -1,3 +1,0 @@
-[ Error  ] IllegalAliasing2.scala:12:15: this collection element is indexed by a variable that goes out of scope while the element is still reachable
-               f(a(0), a(zero)) // Illegal passing of aliased parameters
-                         ^^^^

@@ -109,9 +109,21 @@ trait AssignmentRewrites extends HeapApproximationAnalyses {
 
           case call @ (_: FunctionInvocation | _: ApplyLetRec) if needsArgumentBindings(call) =>
             val Operator(args, rebuild) = call: @unchecked
-            val (bindings, normalizedArgs) = args.map(bindArgument).unzip
+            val (bindings, normalizedArgs) = normalizeOperands(args)(bindArgument)
 
-            withBindings(bindings.flatten, rebuild(normalizedArgs).copiedFrom(call))
+            withBindings(bindings, rebuild(normalizedArgs).copiedFrom(call))
+
+          case _: Tuple | _: ADT | _: ClassConstructor =>
+            val exprOps.Deconstructor(operands, rebuild) = e: @unchecked
+            val (bindings, normalizedOperands) = normalizeOperands(operands)(operand => (Seq.empty, transform(operand)))
+
+            withBindings(bindings, rebuild(normalizedOperands).copiedFrom(e))
+
+          case IfExpr(condition, thenn, elze) if symbols.isMutableType(e.getType) && !exprOps.hasEffect(condition) =>
+            val (thenSnapshots, normalizedThenn) = splitSnapshots(transform(thenn))
+            val (elzeSnapshots, normalizedElze) = splitSnapshots(transform(elze))
+
+            withBindings(thenSnapshots ++ elzeSnapshots, IfExpr(transform(condition), normalizedThenn, normalizedElze).copiedFrom(e))
 
           case FieldAssignment(obj, selector, value) if exprOps.hasEffect(value) =>
             val (receiverBindings, receiver) = bind(obj, "receiver")
@@ -185,6 +197,35 @@ trait AssignmentRewrites extends HeapApproximationAnalyses {
 
         case _ =>
           (Seq.empty, e)
+      }
+
+      /** Normalizes `operands` in order with `normalize`, hoisting the bindings introduced inside each mutable operand so that they stay in scope while its object is used; they stay inside when an earlier operand left in place has an effect that they would run before. */
+      private def normalizeOperands(operands: Seq[Expr])(normalize: Expr => (Seq[(ValDef, Expr)], Expr)): (Seq[(ValDef, Expr)], Seq[Expr]) = {
+        val (bindings, normalizedOperands, _) = operands.foldLeft((Seq.empty[(ValDef, Expr)], Seq.empty[Expr], false)) {
+          case ((bindings, normalizedOperands, effectful), operand) =>
+            val (operandBindings, normalizedOperand) = normalize(operand)
+            val (hoisted, inner) =
+              if (symbols.isMutableType(operand.getType) && !effectful) splitBindings(normalizedOperand)
+              else (Seq.empty, normalizedOperand)
+
+            (bindings ++ operandBindings ++ hoisted, normalizedOperands :+ inner, effectful || exprOps.hasEffect(inner))
+        }
+
+        (bindings, normalizedOperands)
+      }
+
+      /** Splits off the bindings introduced at the head of the branch `e` that only take a snapshot of a variable from outside the branch, before any effect: they can run before the branch is chosen, as reading a variable has no effect and cannot fail. */
+      private def splitSnapshots(e: Expr): (Seq[(ValDef, Expr)], Expr) = {
+        val (bindings, inner) = splitBindings(e)
+        val (snapshots, kept, _) = bindings.foldLeft((Seq.empty[(ValDef, Expr)], Seq.empty[(ValDef, Expr)], false)) {
+          case ((snapshots, kept, effectful), binding @ (_, value)) =>
+            value match {
+              case variable: Variable if !effectful && !kept.exists(_._1.id == variable.id) => (snapshots :+ binding, kept, effectful)
+              case _ => (snapshots, kept :+ binding, effectful || exprOps.hasEffect(value))
+            }
+        }
+
+        (snapshots, withBindings(kept, inner))
       }
 
       /** Binds what is not a variable or a selection in the receiver `e`, with its indices. */
