@@ -104,4 +104,80 @@ class AssignmentRewriteSuite extends AnyFunSuite {
 
     rewriter.extract(hoisting.extract(NoSymbols.withFunctions(Seq(fd)))._1)
   }
+
+  val c = ValDef.fresh("c", BooleanType()).toVariable
+  val row = ValDef.fresh("r", ArrayType(Int32Type()))
+  val len = new FunDef(FreshIdentifier("len"), Seq.empty, Seq(row), Int32Type(), ArrayLength(row.toVariable), Seq.empty)
+  val withLen: Symbols = NoSymbols.withFunctions(Seq(len))
+
+  /** Whether `e` reads an element through two variables, as the normalizer leaves a read once its receiver and index are bound. */
+  def isBoundRead(e: Expr): Boolean = e match {
+    case ArraySelect(_: Variable, _: Variable) => true
+    case _ => false
+  }
+
+  test("The bindings of a row read through a var index enclose the call it is passed to") {
+    val (bindings, body) = peel(hoisting.hoistBody(FunctionInvocation(len.id, Seq.empty, Seq(ArraySelect(a, i))))(using withLen))
+
+    assert(bindings.map(_._1) == Seq("array", "index"))
+    assert(bindings.map(_._2) == Seq(a, i))
+    assert(body match {
+      case FunctionInvocation(len.id, _, Seq(argument)) => isBoundRead(argument)
+      case _ => false
+    }, body)
+  }
+
+  test("The bindings of a row read through a var index enclose the tuple it is stored in") {
+    val (bindings, body) = peel(hoisting.hoistBody(Tuple(Seq(ArraySelect(a, i), Int32Literal(0)))))
+
+    assert(bindings.map(_._1) == Seq("array", "index"))
+    assert(body match {
+      case Tuple(Seq(first, Int32Literal(0))) => isBoundRead(first)
+      case _ => false
+    }, body)
+  }
+
+  test("The bindings of an operand are not hoisted ahead of an earlier operand with an effect") {
+    val assignsIndex = Block(Seq(Assignment(i, Int32Literal(1))), Int32Literal(0))
+    val (bindings, body) = peel(hoisting.hoistBody(Tuple(Seq(assignsIndex, ArraySelect(a, i)))))
+
+    assert(bindings.isEmpty)
+    assert(body match {
+      case Tuple(Seq(`assignsIndex`, Let(_, `a`, Let(_, `i`, read)))) => isBoundRead(read)
+      case _ => false
+    }, body)
+  }
+
+  test("The snapshots of a row read through a var index in a branch enclose the if") {
+    val (bindings, body) = peel(hoisting.hoistBody(IfExpr(c, ArraySelect(a, i), ArraySelect(a, Int32Literal(1)))))
+
+    assert(bindings.map(_._1) == Seq("array", "index"))
+    assert(bindings.map(_._2) == Seq(a, i))
+    assert(body match {
+      case IfExpr(`c`, thenn, ArraySelect(`a`, Int32Literal(1))) => isBoundRead(thenn)
+      case _ => false
+    }, body)
+  }
+
+  test("Only the snapshots of variables leave a branch: its reads stay inside") {
+    val cube = ValDef.fresh("b", ArrayType(intMatrix)).toVariable
+    val (bindings, body) = peel(hoisting.hoistBody(IfExpr(c, ArraySelect(ArraySelect(cube, i), j), ArraySelect(cube, Int32Literal(0)))))
+
+    assert(bindings.map(_._1) == Seq("array", "index", "index"))
+    assert(bindings.map(_._2) == Seq(cube, i, j))
+    assert(body match {
+      case IfExpr(`c`, Let(vd, rowRead, cellRead), _) => isBoundRead(rowRead) && isBoundRead(cellRead) && vd.id.name == "array"
+      case _ => false
+    }, body)
+  }
+
+  test("The heap analysis accepts rows read through a var index in calls and branches") {
+    val iVd = ValDef(i.id, Int32Type(), Seq(IsVar))
+    val branch = ArrayLength(IfExpr(c, ArraySelect(a, i), ArraySelect(a, Int32Literal(1))))
+    val call = FunctionInvocation(len.id, Seq.empty, Seq(ArraySelect(a, i)))
+    val body = LetVar(iVd, Int32Literal(0), Plus(branch, call))
+    val fd = new FunDef(FreshIdentifier("f"), Seq.empty, Seq(a.toVal, c.toVal), Int32Type(), body, Seq.empty)
+
+    rewriter.extract(hoisting.extract(withLen.withFunctions(Seq(fd)))._1)
+  }
 }
