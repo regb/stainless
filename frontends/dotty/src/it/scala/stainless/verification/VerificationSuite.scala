@@ -47,6 +47,8 @@ class VerificationSuite extends VerificationComponentTestSuite {
       "verification/valid/ADTWithArray6",
       "verification/valid/Array3",
       "verification/valid/Array4",
+      // Unknown on the bounds of the elements of nested arrays that `equiv` makes equal
+      "verification/valid/ArrayEquivNested",
     )
 
   private val ignorePrincess = ignoreCommon ++
@@ -57,6 +59,9 @@ class VerificationSuite extends VerificationComponentTestSuite {
       "verification/valid/CustomEquality05", // Princess times out
       // Arrays
       "verification/valid/Exceptions4",
+      "verification/valid/ArrayEquiv",
+      "verification/valid/ArrayEquivNested",
+      "verification/invalid/ArrayEquivWrong",
       // Strings
       "verification/valid/ExceptionMessages",
       "verification/valid/JavaExceptionMessages",

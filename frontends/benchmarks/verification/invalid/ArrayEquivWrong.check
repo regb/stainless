@@ -1,0 +1,16 @@
+5:49;differentElement;array index within bounds;valid
+5:57;differentElement;array index within bounds;valid
+6:12;differentElement;body assertion;invalid
+11:12;differentLength;body assertion;invalid
+18:7;notEquiv;array index within bounds;valid
+18:7;notEquiv;array index within bounds;valid
+19:7;notEquiv;array index within bounds;valid
+19:7;notEquiv;array index within bounds;valid
+20:12;notEquiv;body assertion;invalid
+20:12;notEquiv;body assertion;invalid
+20:13;notEquiv;array index within bounds;valid
+20:13;notEquiv;array index within bounds;valid
+20:13;notEquiv;array index within bounds;valid
+20:13;notEquiv;array index within bounds;valid
+26:7;step;postcondition;invalid
+26:13;step;array index within bounds;valid

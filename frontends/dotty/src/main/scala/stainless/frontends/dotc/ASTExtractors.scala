@@ -1681,6 +1681,23 @@ trait ASTExtractors {
       }
     }
 
+    /** `a.equiv(b)` on arrays, through the implicit class `stainless.lang.ArrayEquiv` */
+    object ExArrayEquiv {
+      def unapply(tree: tpd.Apply): Option[(tpd.Tree, tpd.Tree)] = tree match {
+        case Apply(
+          Select(
+            Apply(
+              TypeApply(ExSymbol("stainless", "lang", "package$", "ArrayEquiv"), _ :: Nil),
+              array :: Nil
+            ),
+            ExNamed("equiv")
+          ), that :: Nil) =>
+          Some((array, that))
+
+        case _ => None
+      }
+    }
+
     /**
      * Extract both Array.length and Array.size as they are equivalent.
      *

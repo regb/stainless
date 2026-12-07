@@ -25,6 +25,7 @@ package object inlining {
     utils.NamedPipeline("FunctionSpecialization", FunctionSpecialization(trees)) `andThen`
     utils.NamedPipeline("UnfoldOpaque", UnfoldOpaque(trees)) `andThen`
     utils.NamedPipeline("CallSiteInline", CallSiteInline(trees)) `andThen`
+    utils.NamedPipeline("ArrayEquivEncoding", ArrayEquivEncoding(trees)) `andThen`
     utils.NamedPipeline("ChooseInjector", ChooseInjector(trees)) `andThen`
     utils.NamedPipeline("ChooseEncoder", ChooseEncoder(trees, trees)) `andThen`
     utils.NamedPipeline("FunctionInlining", FunctionInlining(trees, trace.trees))
