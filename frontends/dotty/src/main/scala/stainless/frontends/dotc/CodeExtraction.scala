@@ -2316,6 +2316,15 @@ class CodeExtraction(inoxCtx: inox.Context,
     case ExArrayUpdated(array, index, newValue) =>
       xt.ArrayUpdated(extractTree(array), extractTree(index), extractTree(newValue))
 
+    case ExArrayEquiv(array, that) =>
+      extractType(array) match {
+        case tpe @ xt.ArrayType(_) if extractType(that) == tpe =>
+          // Encoded by `inlining.ArrayEquivEncoding`, depending on where it occurs
+          val equality = xt.Equals(extractTree(array), extractTree(that)).setPos(tr.sourcePos)
+          xt.Annotated(equality, Seq(xt.Annotation(stainless.extraction.inlining.ArrayEquivEncoding.annotation, Seq.empty)))
+        case _ => outOfSubsetError(tr, "The .equiv() method can only compare arrays of the same type.")
+      }
+
     case ExArrayLength(array) =>
       xt.ArrayLength(extractTree(array))
 

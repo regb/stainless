@@ -252,6 +252,15 @@ package object lang {
     }
   }
 
+  /** The structural comparison of arrays, which `==` is not: on the JVM, `==` compares arrays by reference.
+    * `a.equiv(b)` holds when `a` and `b` have the same length and equal elements, compared with `equiv` when
+    * they are arrays themselves (as `java.util.Objects.deepEquals` does at runtime).
+    */
+  @ignore @library
+  implicit class ArrayEquiv[T](a: Array[T]) {
+    def equiv(that: Array[T]): Boolean = java.util.Objects.deepEquals(a, that)
+  }
+
   @ignore @library
   def swap[@mutable T](a1: Array[T], i1: Int, a2: Array[T], i2: Int): Unit = {
     require(

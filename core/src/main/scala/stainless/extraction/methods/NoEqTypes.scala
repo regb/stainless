@@ -111,7 +111,7 @@ private[methods] trait NoEqTypes:
     case fp: FPType =>
       val name = s"`${fp.asString}`"
       Some(s"$name values can only be compared directly, by a `==` whose operands are both of type $name")
-    case ArrayType(_) => Some("arrays are compared by reference on the JVM")
+    case ArrayType(_) => Some("arrays are compared by reference on the JVM (`a.equiv(b)` compares their elements)")
     case ct: ClassType => classReason(ct)
     case tp: TypeParameter if isNoEq(tp.flags) => Some(s"the type parameter `${tp.id.name}` is annotated `@noeq`")
     case ta: TypeApply =>

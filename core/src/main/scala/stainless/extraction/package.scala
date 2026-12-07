@@ -71,6 +71,7 @@ import inox.collections.*
     "FunctionSpecialization"    -> "Specialize functions",
     "UnfoldOpaque"              -> "Injects equality assumption with inlined call for calls wrapped in unfold keyword",
     "CallSiteInline"            -> "Call-side inline for calls wrapped in inline keyword",
+    "ArrayEquivEncoding"        -> "Encodes `a.equiv(b)` between arrays as the equality of their encodings where it is proved, by their elements elsewhere",
     "ChooseInjector"            -> "Insert chooses where necessary",
     "ChooseEncoder"             -> "Encodes chooses as functions",
     "FunctionInlining"          -> "Transitively inline marked functions",

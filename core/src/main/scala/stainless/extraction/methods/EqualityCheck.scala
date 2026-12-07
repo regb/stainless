@@ -74,7 +74,12 @@ import inox.utils.{NoPosition, Position}
  *  Arrays are treated like `Any` too, with no exception: the JVM compares them
  *  by reference (also as fields of a case class), while Stainless compares
  *  their elements. So `Array`, `Float` and `Double` behave as if they were
- *  annotated `@noeq`.
+ *  annotated `@noeq`. `a.equiv(b)` compares the elements of two arrays, and of
+ *  the arrays they hold, as `java.util.Objects.deepEquals` does: the frontend
+ *  extracts it as an `Equals` annotated for [[inlining.ArrayEquivEncoding]],
+ *  which this phase accepts when the elements below the arrays can be compared
+ *  with `==`. (Floats too, which `deepEquals` compares by their bits, as the
+ *  structural equality does.)
  *
  *  This mirrors how `@mutable` lets a type parameter be instantiated with
  *  mutable types, and as `Any` is also a mutable type for Stainless, a type
@@ -181,6 +186,7 @@ class EqualityCheck(override val s: Trees)(override val t: s.type)(using overrid
       errors += ((pos, msg))
 
     private val refEquals: Flag = Annotation(xlang.OuterIdentities.refEqualsAnnotation, Seq.empty)
+    private val arrayEquiv: Flag = Annotation(inlining.ArrayEquivEncoding.annotation, Seq.empty)
 
     /* ====================================
      *        WHY CLASSES ARE @noeq
@@ -381,6 +387,19 @@ class EqualityCheck(override val s: Trees)(override val t: s.type)(using overrid
             case Equals(lhs, rhs) => Seq(lhs, rhs)
             case _ => Seq(e)
           operands(cmp).foreach(traverse)
+
+        // `a.equiv(b)` between arrays: the elements below the arrays are compared with `==`
+        case Annotated(Equals(lhs, rhs), flags) if flags contains arrayEquiv =>
+          def elements(tpe: Type): Type = widen(tpe) match
+            case ArrayType(base) => elements(base)
+            case other => other
+          val base = elements(lhs.getType)
+          if !base.isInstanceOf[FPType] then
+            unsafe(base).foreach { why =>
+              report(e, s"Cannot compare arrays of `${base.asString}` with `equiv`: their elements are compared with `==`, and $why")
+            }
+          traverse(lhs)
+          traverse(rhs)
 
         // The element type of a collection literal is only found in the literal
         case FiniteSet(_, base) =>
