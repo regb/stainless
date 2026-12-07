@@ -84,9 +84,15 @@ class OperandHoisting(override val s: Trees)(override val t: s.type)(using overr
 
         case call @ (_: FunctionInvocation | _: ApplyLetRec) if needsArgumentBindings(call) =>
           val Operator(args, rebuild) = call: @unchecked
-          val hoistedArgs = args.map(hoistArgument)
+          val (bindings, hoistedArgs) = hoistOperands(args)(argument => bindUnlessImmutable(argument, "argument"))
 
-          Hoisted(hoistedArgs.flatMap(_.bindings), rebuild(hoistedArgs.map(_.expr)).copiedFrom(call))
+          Hoisted(bindings, rebuild(hoistedArgs).copiedFrom(call))
+
+        case _: Tuple | _: ADT | _: ClassConstructor =>
+          val exprOps.Deconstructor(operands, rebuild) = e: @unchecked
+          val (bindings, hoistedOperands) = hoistOperands(operands)(operand => Hoisted(Seq.empty, transform(operand)))
+
+          Hoisted(bindings, rebuild(hoistedOperands).copiedFrom(e))
 
         case FieldAssignment(obj, selector, value) if exprOps.hasEffect(value) =>
           val receiver = bind(obj, "receiver")
@@ -147,13 +153,36 @@ class OperandHoisting(override val s: Trees)(override val t: s.type)(using overr
         case _ => false
       }
 
-      /** The `if` `e`, its condition bound to a fresh variable unless it is immutable or a class test. */
+      /** The `if` `e`, its condition bound to a fresh variable unless it is immutable or a class test, and the snapshots its branches take of variables hoisted after the condition when it is of mutable type. */
       private def hoistIf(e: IfExpr): Hoisted = {
-        if (symbols.isImmutableExpression(e.cond) || isClassTest(e.cond)) {
-          return Hoisted(Seq.empty, IfExpr(transform(e.cond), transform(e.thenn), transform(e.elze)).copiedFrom(e))
+        val condition =
+          if (symbols.isImmutableExpression(e.cond) || isClassTest(e.cond)) Hoisted(Seq.empty, transform(e.cond))
+          else bind(e.cond, "cond")
+
+        if (!symbols.isMutableType(e.getType)) {
+          return condition.map(IfExpr(_, transform(e.thenn), transform(e.elze)).copiedFrom(e))
         }
 
-        bind(e.cond, "cond").map(cond => IfExpr(cond, transform(e.thenn), transform(e.elze)).copiedFrom(e))
+        val thenn = hoistBranch(e.thenn)
+        val elze = hoistBranch(e.elze)
+
+        Hoisted(condition.bindings ++ thenn.bindings ++ elze.bindings, IfExpr(condition.expr, thenn.expr, elze.expr).copiedFrom(e))
+      }
+
+      /** The branch `e`, with the bindings it hoists that only take a snapshot of a variable from outside the branch, ahead of any effect, left to hoist out of it:
+       * reading a variable has no effect and cannot fail, so they can run before the branch is chosen, while its reads stay inside.
+       */
+      private def hoistBranch(e: Expr): Hoisted = {
+        val hoisted = hoist(e)
+        val (snapshots, kept, _) = hoisted.bindings.foldLeft((Seq.empty[(ValDef, Expr)], Seq.empty[(ValDef, Expr)], false)) {
+          case ((snapshots, kept, effectful), binding @ (_, value)) =>
+            value match {
+              case variable: Variable if !effectful && !kept.exists(_._1.id == variable.id) => (snapshots :+ binding, kept, effectful)
+              case _ => (snapshots, kept :+ binding, effectful || exprOps.hasEffect(value))
+            }
+        }
+
+        Hoisted(snapshots, Hoisted(kept, hoisted.expr).toExpr)
       }
 
       /** The match `e` as an `if` chain over its cases, its scrutinee bound to a fresh variable unless it is one. */
@@ -241,13 +270,21 @@ class OperandHoisting(override val s: Trees)(override val t: s.type)(using overr
         args.exists(arg => symbols.isMutableType(arg.getType) || exprOps.hasEffect(arg))
       }
 
-      /** The argument `argument`, bound unless it is of mutable type or immutable. */
-      private def hoistArgument(argument: Expr): Hoisted = {
-        if (symbols.isMutableType(argument.getType)) {
-          return Hoisted(Seq.empty, transform(argument))
+      /** The `operands` of an expression, in order: each mutable one with the operands it names hoisted, so that they stay in scope while its object is used, the others
+       * through `hoistImmutable`. A mutable operand keeps its bindings when an earlier operand left in place has an effect that they would run before.
+       */
+      private def hoistOperands(operands: Seq[Expr])(hoistImmutable: Expr => Hoisted): (Seq[(ValDef, Expr)], Seq[Expr]) = {
+        val (bindings, hoistedOperands, _) = operands.foldLeft((Seq.empty[(ValDef, Expr)], Seq.empty[Expr], false)) {
+          case ((bindings, hoistedOperands, effectful), operand) =>
+            val hoisted =
+              if (!symbols.isMutableType(operand.getType)) hoistImmutable(operand)
+              else if (effectful) Hoisted(Seq.empty, transform(operand))
+              else hoist(operand)
+
+            (bindings ++ hoisted.bindings, hoistedOperands :+ hoisted.expr, effectful || exprOps.hasEffect(hoisted.expr))
         }
 
-        bindUnlessImmutable(argument, "argument")
+        (bindings, hoistedOperands)
       }
 
       /** Binds what is not a variable or a selection in the receiver `e`, with its indices. */
