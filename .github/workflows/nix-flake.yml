@@ -1,0 +1,45 @@
+name: Nix flake
+
+# Checks that the development shell of flake.nix still builds on a fresh machine, and that
+# Stainless builds and verifies a program in it with each solver. Its pins (nixpkgs, the JDK, sbt,
+# and the solvers of inox/solvers.json) can break without any change to the code, so it runs
+# weekly, and on demand, rather than on every pull request.
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '0 4 * * 1' # Mondays, 04:00 UTC
+
+jobs:
+  flake:
+    # Not on the schedule of forks
+    if: github.event_name != 'schedule' || github.repository == 'epfl-lara/stainless'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+    - name: Checkout
+      uses: actions/checkout@v7
+      with:
+        submodules: recursive
+    - name: Install Nix
+      uses: cachix/install-nix-action@v32
+    - name: Build the development shell
+      run: nix develop --command true
+    - name: Tool versions
+      run: |
+        nix develop --command bash -c '
+          java -version
+          z3 --version
+          cvc5 --version | head -1
+          cvc4 --version | head -1
+          bitwuzla --version'
+    - name: Build Stainless
+      run: nix develop --command sbt -batch Universal/stage
+    - name: Verify a program with each solver
+      run: |
+        for solver in nativez3 smt-z3 smt-cvc5 smt-cvc4; do
+          echo "::group::$solver"
+          nix develop --command frontends/dotty/target/universal/stage/bin/stainless-dotty \
+            --solvers=$solver --vc-cache=false --timeout=30 \
+            frontends/benchmarks/verification/valid/InsertionSort.scala
+          echo "::endgroup::"
+        done
