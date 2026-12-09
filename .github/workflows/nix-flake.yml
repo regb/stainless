@@ -5,6 +5,9 @@ name: Nix flake
 # and the solvers of inox/solvers.json) can break without any change to the code, so it runs
 # weekly, and on demand, rather than on every pull request.
 on:
+  # TEMPORARY, to test on the fork: drop before opening a pull request
+  push:
+    branches: [nix-flake-check]
   workflow_dispatch:
   schedule:
     - cron: '0 4 * * 1' # Mondays, 04:00 UTC
