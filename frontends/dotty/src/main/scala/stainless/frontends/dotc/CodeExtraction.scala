@@ -2545,6 +2545,15 @@ class CodeExtraction(inoxCtx: inox.Context,
       )
   }
 
+  /** The type of a receiver, `tpe`, that selects how to extract a call on it: the upper bound of an abstract
+    * type member, whose methods are those of its bound (Stainless types the call through the bound too). Opaque
+    * types, which are abstract outside their scope, are resolved by [[extractType]]. */
+  private def receiverType(tpe: Type): Type = tpe.widen match {
+    case tr: TypeRef if tr.symbol.is(Deferred) && !tr.symbol.is(Param) && !tr.symbol.isOpaqueAlias =>
+      receiverType(tr.info.hiBound)
+    case _ => tpe
+  }
+
   private def extractCall(tr: tpd.Tree, rec: Option[tpd.Tree], sym: Symbol, tps: Seq[tpd.Tree], args: Seq[tpd.Tree])(using dctx: DefContext): xt.Expr = {
     if (isSyntheticArrayAccessor(sym))
       outOfSubsetError(tr, s"Stainless does not support references to the synthetic accessor `${sym.name.toString}`")
@@ -2609,7 +2618,7 @@ class CodeExtraction(inoxCtx: inox.Context,
           xt.ApplyLetRec(id, tparams.map(_.tp), tpe, tps map extractType, extractArgs(sym, args)).setPos(tr.sourcePos)
       }
 
-    case Some(lhs) => stripAnnotationsExceptStrictBV(extractType(lhs)(using dctx.setResolveTypes(true))).stripToplevelRefinement match {
+    case Some(lhs) => stripAnnotationsExceptStrictBV(extractType(receiverType(lhs.tpe))(using dctx.setResolveTypes(true), lhs.sourcePos)).stripToplevelRefinement match {
       case ct: (xt.ClassType | xt.LocalClassType) =>
         val isCtorField = (sym `is` ParamAccessor) || (sym `is` CaseAccessor)
         val isNonCtorField = sym.isField && !isCtorField
