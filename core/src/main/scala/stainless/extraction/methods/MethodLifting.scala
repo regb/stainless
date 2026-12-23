@@ -104,15 +104,15 @@ class MethodLifting(override val s: Trees, override val t: oo.Trees)
     override def transform(e: s.Expr): t.Expr = e match {
       case s.MethodInvocation(rec, id, tps, args) =>
         given s.Symbols = symbols
-        val ct = rec.getTpe(stripRefinements = false).stripToplevelRefinement match {
+        // The class of the receiver: an alias stands for its definition, and an abstract type member for its
+        // upper bound
+        def receiverClass(tpe: s.Type): s.ClassType = tpe.stripToplevelRefinement match {
           case ct: s.ClassType => ct
-          case ta: s.TypeApply if ta.lookupTypeDef.isDefined && !ta.isAbstract =>
-            ta.resolve.stripToplevelRefinement match {
-              case ct: s.ClassType => ct
-              case other => context.reporter.fatalError(rec.getPos, s"Unexpected type for method invocation receiver: got $other")
-            }
+          case ta: s.TypeApply if ta.lookupTypeDef.isDefined =>
+            receiverClass(if (ta.isAbstract) ta.upperBound else ta.resolve)
           case other => context.reporter.fatalError(rec.getPos, s"Unexpected type for method invocation receiver: got $other")
         }
+        val ct = receiverClass(rec.getTpe(stripRefinements = false))
         val cid = symbols.getFunction(id).flags.collectFirst { case s.IsMethodOf(cid) => cid }.get
         val tcd = (ct.tcd +: ct.tcd.ancestors).find(_.id == cid).get
         rootCall(e, rec, id, tps, args, ct).getOrElse(
