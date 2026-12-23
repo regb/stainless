@@ -32,8 +32,15 @@ abstract class ThreadedFrontend(callback: CallBack, ctx: inox.Context) extends F
           initRun()
           callback.beginExtractions()
           onRun()
-        } finally {
+        } catch {
+          // What follows works on incomplete definitions, and its errors must not hide this one
+          case e: Throwable =>
+            try callback.endExtractions() catch { case after: Throwable => e.addSuppressed(after) }
+            throw e
+        }
+        try {
           callback.endExtractions()
+        } finally {
           onEnd()
           val end = System.currentTimeMillis()
           ctx.reporter.info(s"Done in %.2fs".format((end - start) / 1000d))
