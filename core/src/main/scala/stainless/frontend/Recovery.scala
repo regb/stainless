@@ -90,7 +90,60 @@ class Recovery(symbols: xt.Symbols)(using val context: inox.Context) {
 }
 
 object Recovery {
+  /** Flags the definitions of a compiled dependency, read from TASTy. They may refer to what Stainless does not
+    * support, and are recovered as if they were `@extern`. */
+  val FromDependency: xt.Flag = xt.Annotation("fromDependency", Seq.empty)
+
+  /** Flags the definitions of a compiled dependency that are `@extern` only because Stainless does not support them,
+    * and not because their author wrote so. */
+  val Opaque: xt.Flag = xt.Annotation("opaqueDependency", Seq.empty)
+
   def recover(symbols: xt.Symbols)(using ctx: inox.Context): xt.Symbols = {
+    val recovered = recoverMissing(symbols)
+    checkOpaqueCalls(recovered)
+    recovered
+  }
+
+  /** Rejects the code that uses the result of an opaque function of a dependency, directly or through other functions
+    * of the dependency.
+    *
+    * An `@extern` function has the same result each time that it is called with the same arguments. Those who write
+    * `@extern` are responsible for this, but nobody has checked it for a function that Stainless happens not to
+    * support, such as one that reads a clock or a variable. The user has to state it, with a wrapper. */
+  private def checkOpaqueCalls(symbols: xt.Symbols)(using ctx: inox.Context): Unit = {
+    def isUnpredictable(fd: xt.FunDef): Boolean =
+      fd.flags.contains(Opaque) && !fd.flags.contains(xt.IsPure) && fd.returnType != xt.UnitType() &&
+        !fd.flags.exists { case xt.IsField(_) => true case _ => false }
+
+    val opaque = symbols.functions.values.filter(isUnpredictable).map(_.id).toOrderedSet
+    if (opaque.nonEmpty) {
+      def dependencies(d: xt.Definition) = (new XLangDependenciesFinder)(d)
+      val (inDependencies, others) =
+        (symbols.functions.values ++ symbols.classes.values ++ symbols.typeDefs.values).toSeq
+          .partition(_.flags.contains(FromDependency))
+
+      val callers = inDependencies.collect {
+        case fd: xt.FunDef if !fd.flags.contains(xt.Extern) => fd.id -> dependencies(fd).keySet
+      }
+      var unpredictable = opaque
+      var changed = true
+      while (changed) {
+        val more = callers.collect { case (id, deps) if !unpredictable(id) && deps.exists(unpredictable) => id }
+        unpredictable = unpredictable ++ more
+        changed = more.nonEmpty
+      }
+
+      for (d <- others; (id, info) <- dependencies(d).toSeq.sortBy(_._1.fullName) if unpredictable(id)) {
+        val reason = if (opaque(id)) "is not supported" else "calls a method that is not supported"
+        ctx.reporter.error(info.positions.headOption.getOrElse(d.getPos),
+          s"${id.fullName} is a method of a compiled dependency that $reason by Stainless: its result may differ between calls. " +
+            "Call it in an @extern function, which is @pure if its result only depends on its arguments.")
+      }
+      ctx.reporter.terminateIfError()
+    }
+  }
+
+  private def recoverMissing(symbols: xt.Symbols)(using ctx: inox.Context): xt.Symbols = {
     val allDefs = (
       symbols.functions.values ++
       symbols.classes.values ++
@@ -228,7 +281,8 @@ object RecoverExternTypes extends RecoveryStrategy {
   }
 
   override protected def recoverFunction(fd: xt.FunDef, missing: Set[Identifier]): Recovered[xt.FunDef] = {
-    if (!fd.flags.contains(xt.Extern))
+    val isDependency = fd.flags.contains(Recovery.FromDependency)
+    if (!fd.flags.contains(xt.Extern) && !isDependency)
       return Left(fd -> missing)
 
     val externTypes = fd.params.map(ExternType(_)) ++ Seq(ExternType(fd.returnType, fd.flags contains xt.IsPure))
@@ -239,14 +293,25 @@ object RecoverExternTypes extends RecoveryStrategy {
 
     val returnType = xt.typeOps.replace(subst, fd.returnType)
 
-    Right(fd.copy(
+    val recovered = fd.copy(
       params = fd.params.map(vd => vd.copy(tpe = xt.typeOps.replace(subst, vd.tpe))),
       returnType = returnType,
       fullBody = xt.NoTree(returnType)
-    ))
+    )
+    if (!isDependency) Right(recovered)
+    else {
+      val isDeclared = fd.flags.contains(xt.Extern) && !fd.flags.contains(Recovery.Opaque)
+      val opaque = recovered.copy(flags = (fd.flags ++ (if (isDeclared) Seq() else Seq(xt.Extern, Recovery.Opaque))).distinct)
+      // Only the body may be at fault: the specification is then kept
+      val specced = opaque.copy(fullBody = xt.exprOps.BodyWithSpecs(fd.fullBody).withBody(xt.NoTree(returnType)).reconstructed)
+      val finder = new XLangDependenciesFinder
+      Right(if (finder(specced).keySet.exists(missing)) opaque else specced)
+    }
   }
 
   override protected def recoverClass(cd: xt.ClassDef, missing: Set[Identifier]): Recovered[xt.ClassDef] = {
+    if (cd.flags.contains(Recovery.FromDependency)) return Right(recoverDependencyClass(cd, missing))
+
     val (externFields, otherFields) = cd.fields.partition(_.flags contains xt.Extern)
     val (externTypes, otherTypes) = (externFields.map(ExternType(_)), otherFields.map(_.tpe))
 
@@ -265,8 +330,21 @@ object RecoverExternTypes extends RecoveryStrategy {
     else Left(recovered -> stillMissing.map(_.id))
   }
 
+  /** The fields with an unknown type become `@extern`, and the unknown parents are forgotten. */
+  private def recoverDependencyClass(cd: xt.ClassDef, missing: Set[Identifier]): xt.ClassDef = {
+    val fields = cd.fields.map { vd =>
+      val types = collectMissingTypes(vd.tpe, missing)
+      if (types.isEmpty) vd
+      else {
+        val subst: Map[xt.Type, xt.Type] = types.map(tp => tp -> replaceMissingType(tp, isPure = false)).toOrderedMap
+        vd.copy(tpe = xt.typeOps.replace(subst, vd.tpe), flags = (vd.flags ++ Seq(xt.Extern, xt.IsVar)).distinct).copiedFrom(vd)
+      }
+    }
+    cd.copy(fields = fields, parents = cd.parents.filter(collectMissingTypes(_, missing).isEmpty)).copiedFrom(cd)
+  }
+
   override protected def recoverTypeDef(td: xt.TypeDef, missing: Set[Identifier]): Recovered[xt.TypeDef] = {
-    if (!td.flags.contains(xt.Extern))
+    if (!td.flags.contains(xt.Extern) && !td.flags.contains(Recovery.FromDependency))
       return Left(td -> missing)
 
      val missingExternTypes = ExternType(td).collect(missing)

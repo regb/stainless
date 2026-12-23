@@ -30,9 +30,17 @@ import Utils.*
 import scala.collection.mutable.Map as MutableMap
 import scala.language.implicitConversions
 
+/** Extracts the definitions of a compilation unit.
+  *
+  * The code of a compiled dependency (`isDependency`) may use any feature of Scala. The definitions that Stainless
+  * does not support, which are those in `unsupported` along with those that fail to be extracted, are extracted as if
+  * they were `@extern`. They are left out if this fails too: Stainless then rejects the code that refers to them.
+  */
 class CodeExtraction(inoxCtx: inox.Context,
                      symbolMapping: SymbolMapping,
-                     exportedSymsMapping: ExportedSymbolsMapping)
+                     exportedSymsMapping: ExportedSymbolsMapping,
+                     isDependency: Boolean = false,
+                     unsupported: Set[Symbol] = OrderedSet.empty[Symbol])
                     (using override val dottyCtx: DottyContext)
   extends ASTExtractors {
 
@@ -56,7 +64,46 @@ class CodeExtraction(inoxCtx: inox.Context,
     symbolMapping.fetch(sym, SymbolMapping.FetchingMode.EnumType)
   }
 
+  /** The definitions of a dependency that are extracted as `@extern`. */
+  private val opaqueDefs = scala.collection.mutable.LinkedHashSet.from(unsupported)
+  /** The definitions of a dependency that are not extracted. */
+  private val droppedDefs = scala.collection.mutable.LinkedHashSet.empty[Symbol]
+
+  /** Runs `extract`, which extracts the definition `d`. In a dependency, `d` becomes `@extern` if this fails, and is
+    * left out if this fails again. */
+  private def tolerant(d: tpd.Tree)(extract: => Unit): Unit = {
+    def attempt(): Boolean =
+      try { extract; true }
+      catch {
+        case e: frontend.UnsupportedCodeException =>
+          reporter.debug(e.pos, s"[dependency] ${e.getMessage}")(using frontend.DebugSectionFrontend)
+          false
+      }
+    val sym = d.symbol
+    if (!isDependency) extract
+    // Objects are containers, whose definitions are extracted one by one
+    else if (sym.isClass) { if ((opaqueDefs(sym) && !sym.is(ModuleClass)) || !attempt()) droppedDefs += sym }
+    else if (!attempt()) {
+      if (!sym.exists || opaqueDefs(sym) || !{ opaqueDefs += sym; attempt() }) { if (sym.exists) droppedDefs += sym }
+    }
+  }
+
+  /** Tells the user which definitions of a dependency are not extracted as they are. */
+  def reportUnsupportedDefinitions(): Unit = {
+    def report(syms: Iterable[Symbol], what: String): Unit = if (syms.nonEmpty)
+      reporter.warning(s"Stainless does not support ${syms.size} definition(s) of the compiled dependency " +
+        s"${syms.head.topLevelClass.showFullName}, and $what: ${syms.map(_.name.show).toSeq.distinct.mkString(", ")}")
+    val dropped = droppedDefs.toOrderedSet
+    report(opaqueDefs.filterNot(dropped), "knows nothing of what they do")
+    report(dropped.filterNot(_ `is` Synthetic), "leaves them out")
+  }
+
   private def annotationsOf(sym: Symbol, ignoreOwner: Boolean = false): Seq[xt.Flag] = {
+    val flags = declaredAnnotationsOf(sym, ignoreOwner)
+    if (opaqueDefs(sym) && !flags.contains(xt.Extern)) flags ++ Seq(xt.Extern, frontend.Recovery.Opaque) else flags
+  }
+
+  private def declaredAnnotationsOf(sym: Symbol, ignoreOwner: Boolean): Seq[xt.Flag] = {
     getAnnotations(sym, ignoreOwner = ignoreOwner)
       .filter { case (name, _) => !name.startsWith("isabelle") }
       .map { case (name, args) =>
@@ -173,9 +220,13 @@ class CodeExtraction(inoxCtx: inox.Context,
     } catch {
       case e: frontend.UnsupportedCodeException =>
         reporter.debug(e.pos, "[ignored] " + e.getMessage, e)
-        xt.Untyped
+        if (isDependency) xt.UnknownType(false) else xt.Untyped
     }
   }
+
+  /** The type of the definition `sym`, which may be unknown for the opaque definitions of a dependency. */
+  private def definitionType(sym: Symbol, tpt: tpd.Tree)(using DefContext): xt.Type =
+    if (opaqueDefs(sym)) stainlessType(tpt.tpe)(using summon[DefContext], tpt.sourcePos) else extractType(tpt)
 
   private def extractImports(i: tpd.Import): Seq[xt.Import] = {
     def selectorChain(t: tpd.Tree): Seq[String] = t match {
@@ -287,7 +338,7 @@ class CodeExtraction(inoxCtx: inox.Context,
       others ++ objs
     }
 
-    for (d <- orderedStats) d match {
+    for (d <- orderedStats) tolerant(d)(d match {
       case tpd.EmptyTree =>
         // ignore
 
@@ -459,8 +510,9 @@ class CodeExtraction(inoxCtx: inox.Context,
         // ignore
 
       case other =>
-        reporter.warning(other.sourcePos, s"Stainless does not support the following tree in static containers:\n$other")
-    }
+        if (!isDependency)
+          reporter.warning(other.sourcePos, s"Stainless does not support the following tree in static containers:\n$other")
+    })
 
     (imports, classes, functions, typeDefs, subs, allClasses, allFunctions, allTypeDefs)
   }
@@ -757,7 +809,7 @@ class CodeExtraction(inoxCtx: inox.Context,
     var memberTypeDefs: Seq[xt.TypeDef] = Seq.empty
 
     // We collect the methods and fields
-    for ((d, i) <- template.body.zipWithIndex) d match {
+    for ((d, i) <- template.body.zipWithIndex) tolerant(d)(d match {
       case tpd.EmptyTree =>
         // ignore
 
@@ -862,7 +914,7 @@ class CodeExtraction(inoxCtx: inox.Context,
       // Not a warning: the tree would be dropped, together with the assertions it may contain
       case other =>
         outOfSubsetError(other, s"In class $id, Stainless does not support:\n$other")
-    }
+    })
 
     methods ++= extractParentArguments(sym, template, classType, inLibrary)(using tpCtx)
 
@@ -889,7 +941,8 @@ class CodeExtraction(inoxCtx: inox.Context,
       tparams.map(xt.TypeParameterDef(_)),
       parents,
       fields,
-      flags
+      // The variables that are left out may change the results of the methods
+      if (template.body.exists(d => (d.symbol `is` Mutable) && droppedDefs(d.symbol))) (flags :+ xt.IsMutable).distinct else flags
     ).setPos(sym.sourcePos)
 
     (xcd, allMethods ++ memberFunctions, allTypeMembers ++ memberTypeDefs, memberClasses)
@@ -987,11 +1040,12 @@ class CodeExtraction(inoxCtx: inox.Context,
 
   private def extractAccessor(classType: xt.ClassType | xt.LocalClassType, isAbstractClass: Boolean, vd: tpd.ValDef, fieldPos: Int)(using dctx: DefContext): Seq[xt.FunDef] = {
     val vdSym = vd.symbol
-    val retType = extractType(vd.tpt)
+    val retType = definitionType(vdSym, vd.tpt)
     val thiss = classType match {
       case ct: xt.ClassType => xt.This(ct)
       case lct: xt.LocalClassType => xt.LocalThis(lct)
     }
+    def fieldBody = if (opaqueDefs(vdSym)) xt.NoTree(retType).setPos(vd.sourcePos) else extractTree(vd.rhs)
     vd match {
       case ExCtorFieldDef(_, _, _) | ExCtorMutableFieldDef(_, _, _) =>
         // Constructor fields are mapped to an xt.Field
@@ -1039,7 +1093,7 @@ class CodeExtraction(inoxCtx: inox.Context,
             Seq.empty,
             Seq.empty,
             retType,
-            extractTree(vd.rhs),
+            fieldBody,
             // The initialiser is final: a subclass may only override the accessor
             (flags ++ Seq(xt.IsField(vd.symbol `is` Lazy), xt.FieldDefPosition(fieldPos), xt.Final)).distinct
           ).setPos(vdSym.sourcePos)
@@ -1066,7 +1120,7 @@ class CodeExtraction(inoxCtx: inox.Context,
           Seq.empty,
           Seq.empty,
           retType,
-          extractTree(vd.rhs),
+          fieldBody,
           flags ++ Seq(xt.IsField(true)) // No xt.FieldDefPosition on purpose
         ).setPos(vdSym.sourcePos)
         Seq(fieldFnDef)
@@ -1191,7 +1245,7 @@ class CodeExtraction(inoxCtx: inox.Context,
       .copy(tparams = dctx.tparams ++ (tparams.map(_.symbol) zip ntparams))
       .copy(isExtern = dctx.isExtern || ((flags contains xt.Extern) && !isCompiledByGenC))
 
-    lazy val retType = extractType(tree.tpt)(using nctx)
+    lazy val retType = definitionType(sym, tree.tpt)(using nctx)
     val (finalBody, returnType) = if (isAbstract) {
       (xt.NoTree(retType).setPos(sym.sourcePos), retType)
     } else {
