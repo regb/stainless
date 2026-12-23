@@ -105,7 +105,8 @@ class CodeExtraction(inoxCtx: inox.Context,
 
   private def declaredAnnotationsOf(sym: Symbol, ignoreOwner: Boolean): Seq[xt.Flag] = {
     getAnnotations(sym, ignoreOwner = ignoreOwner)
-      .filter { case (name, _) => !name.startsWith("isabelle") }
+      // The contracts are part of the body, see `withContracts`
+      .filter { case (name, _) => !name.startsWith("isabelle") && !name.startsWith("contracts.") }
       .map { case (name, args) =>
         xt.extractFlag(name, args.map(extractTree(_)(using DefContext())))
     }
@@ -1135,10 +1136,10 @@ class CodeExtraction(inoxCtx: inox.Context,
           Seq.empty,
           Seq.empty,
           retType,
-          xt.NoTree(retType),
+          withContracts(vdSym, Seq.empty, retType, xt.NoTree(retType).setPos(vdSym.sourcePos)),
           // For some reasons, the Scalac frontend annotates these abstract vals as @fieldDefPosition, even though they are not @field.
           // We do the same here: latter Stainless phases may depend on this oddity.
-          commonFunctionFlags(vdSym, isAbstract = true) ++ Seq(xt.FieldDefPosition(fieldPos), xt.IsAccessor(None))
+          commonFunctionFlags(vdSym, isAbstract = !hasContracts(vdSym)) ++ Seq(xt.FieldDefPosition(fieldPos), xt.IsAccessor(None))
         ).setPos(vdSym.sourcePos)
         Seq(accessorFnDef)
 
@@ -1184,6 +1185,67 @@ class CodeExtraction(inoxCtx: inox.Context,
     flags.distinct
   }
 
+  /** Adds the contracts of the `@requires` and `@ensures` annotations of `sym` to `body`. The parameters `params` of
+    * `sym` have the values `args`. */
+  private def withContracts(sym: Symbol, args: Seq[() => xt.Expr], returnType: xt.Type, body: xt.Expr)(using dctx: DefContext): xt.Expr = {
+    // The function `pred`, applied to `values`
+    def instantiate(name: String, pred: tpd.Tree, values: Seq[() => xt.Expr]): xt.Expr = {
+      // The function may have type parameters, which are those of `sym`
+      def lambda(t: tpd.Tree): Option[(Seq[Symbol], Seq[tpd.ValDef], tpd.Tree)] = stripInlineMarkers(t) match {
+        case ExLambda(vds, rhs) => Some((Seq.empty, vds, rhs))
+        case Block(List(dd: tpd.DefDef), _) if dd.termParamss.isEmpty =>
+          lambda(dd.rhs).map((tps, vds, rhs) => (dd.leadingTypeParams.map(_.symbol) ++ tps, vds, rhs))
+        case Block(List(dd: tpd.DefDef), _) => Some((dd.leadingTypeParams.map(_.symbol), dd.termParamss.flatten, dd.rhs))
+        case Typed(t, _) => lambda(t)
+        case Block(Nil, t) => lambda(t)
+        case t @ Apply(_, _) if t.symbol.isConstructor && t.symbol.owner.isAnonymousClass => None
+        // `[T] => (x: T) => ...` is an instance of an anonymous class of `PolyFunction`
+        case Block(Seq(cd @ TypeDef(_, impl: tpd.Template @unchecked)), _) if cd.symbol.isAnonymousClass =>
+          impl.body.collectFirst {
+            case dd @ DefDef(nme.apply, List(tpd.TypeDefs(tps), tpd.ValDefs(vds)), _, _) => (tps.map(_.symbol), vds, dd.rhs)
+          }
+        case _ => None
+      }
+      val (tps, vds, rhs) = lambda(pred).getOrElse(outOfSubsetError(pred, s"The argument of @$name must be a function literal"))
+      if (vds.size != values.size)
+        outOfSubsetError(pred, s"The function of @$name has ${vds.size} parameters, instead of the ${values.size} of ${sym.name.show}")
+      val symTps = dctx.tparams.filter(_._1.owner == sym).toSeq.map(_._2)
+      if (tps.nonEmpty && tps.size != symTps.size)
+        outOfSubsetError(pred, s"The function of @$name must have the type parameters of ${sym.name.show}")
+      val ctx = dctx.copy(tparams = dctx.tparams ++ (tps zip symTps)).withNewVars((vds.map(_.symbol) zip values).toOrderedMap)
+      // A contract is not executed
+      val res = extractTree(rhs)(using ctx)
+      xt.Annotated(res, Seq(xt.Ghost)).setPos(res)
+    }
+
+    // From the last one, as each precondition is added before the others
+    sym.annotations.filter(a => a.symbol.showFullName.startsWith("stainless.annotation.")).reverse.foldLeft(body) { (body, annot) =>
+      annot.symbol.name.show match {
+        case "requires" =>
+          val pre = instantiate("requires", annot.arguments.head, args)
+          // The body may already have several `require`
+          xt.exprOps.BodyWithSpecs(body).addSpec(Some(xt.exprOps.Precondition(pre).setPos(pre))).reconstructed
+        case "ensures" =>
+          val pred = annot.arguments.head
+          val vd = xt.ValDef(FreshIdentifier("res"), returnType, Seq.empty).setPos(pred.sourcePos)
+          val res = () => vd.toVariable
+          // The parameters are optional
+          val arity = stripInlineMarkers(pred) match { case ExLambda(vds, _) => vds.size; case _ => args.size + 1 }
+          val post = instantiate("ensures", pred, if (arity == 1) Seq(res) else args :+ res)
+          val all = xt.exprOps.postconditionOf(body) match {
+            case Some(xt.Lambda(Seq(old), cond)) =>
+              xt.Lambda(Seq(vd), xt.And(xt.exprOps.replaceFromSymbols(OrderedMap(old -> vd.toVariable), cond), post).setPos(post))
+            case _ => xt.Lambda(Seq(vd), post)
+          }
+          xt.exprOps.withPostcondition(body, Some(all.setPos(pred.sourcePos)))
+        case _ => body
+      }
+    }
+  }
+
+  private def hasContracts(sym: Symbol): Boolean =
+    sym.annotations.exists(a => Seq("stainless.annotation.contracts.requires", "stainless.annotation.contracts.ensures").contains(a.symbol.showFullName))
+
   private def extractFunction(
     sym: Symbol,
     tree: tpd.ValOrDefDef,
@@ -1228,7 +1290,8 @@ class CodeExtraction(inoxCtx: inox.Context,
 
     val id = getIdentifier(sym)
     val isAbstract = rhs == tpd.EmptyTree
-    val flags = commonFunctionFlags(sym, isAbstract)
+    // As those that have the body `AbstractMethodBody()`, the abstract methods with a contract don't have the flag
+    val flags = commonFunctionFlags(sym, isAbstract && !hasContracts(sym))
     // GenC compiles the @gencVisible functions, whose bodies are thus extracted as any other body: they have to be
     // supported. Unless they are implemented in C with @cCode.function or dropped with @cCode.drop: their bodies are
     // then ignored, as those of the other @extern functions, and can use any feature of Scala.
@@ -1303,13 +1366,13 @@ class CodeExtraction(inoxCtx: inox.Context,
       }
     }
 
-    val fullBody = if (fctx.isExtern) {
+    val fullBody = withContracts(sym, filteredVParams.map(p => paramsMap(p.symbol)), returnType, if (fctx.isExtern) {
       val specced = xt.exprOps.BodyWithSpecs(finalBody)
       specced.bodyOpt foreach { KeywordChecker.traverse }
       specced.withBody(xt.NoTree(returnType)).reconstructed.setPos(rhs.sourcePos)
     } else {
       finalBody
-    }
+    })(using fctx)
 
     val obsEquivFlag = observationallyEquivalentFlag(newParams, fullBody).toSeq
 

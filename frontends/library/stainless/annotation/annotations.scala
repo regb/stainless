@@ -30,6 +30,32 @@ class mkTest extends Annotation
 @ignore @field @getter @setter @param
 class extern extends Annotation
 
+/** Contracts as annotations. They are apart from the others since `ensures` is also in `stainless.lang.Ensures`. */
+@ignore
+object contracts {
+
+  /** A precondition of the annotated method: a function of its parameters, in order.
+    *
+    * Unlike `require`, it does not need a body, so an abstract method that has a contract stays abstract:
+    *
+    * {{{
+    *   @requires((x: Int) => 0 <= x && x < width)
+    *   @ensures((x: Int, res: Int) => res >= x)
+    *   def column(x: Int): Int
+    * }}}
+    *
+    * The function can refer to the members of the enclosing class, but not to the type parameters of the method: it
+    * has its own if it needs them, `[T] => (xs: List[T]) => xs.nonEmpty`. Several annotations are a conjunction.
+    */
+  @ignore
+  class requires(precondition: Any) extends StaticAnnotation
+
+  /** A postcondition of the annotated method: a function of its result, or of its parameters, in order, and of its
+    * result. See [[requires]]. */
+  @ignore
+  class ensures(postcondition: Any) extends StaticAnnotation
+}
+
 /** Keeps the annotated definition for GenC, which verification ignores or treats as `@extern`.
   *
   *  - `@ignore @gencVisible`: the definition is removed for verification, but compiled by GenC. On a constructor
