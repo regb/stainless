@@ -291,10 +291,10 @@ object RecoverExternTypes extends RecoveryStrategy {
       case ExternType(tp, isPure) => tp -> replaceMissingType(tp, isPure)
     }.toOrderedMap
 
-    val returnType = xt.typeOps.replace(subst, fd.returnType)
+    val returnType = replaceTypes(subst, fd.returnType)
 
     val recovered = fd.copy(
-      params = fd.params.map(vd => vd.copy(tpe = xt.typeOps.replace(subst, vd.tpe))),
+      params = fd.params.map(vd => vd.copy(tpe = replaceTypes(subst, vd.tpe))),
       returnType = returnType,
       fullBody = xt.NoTree(returnType)
     )
@@ -321,7 +321,7 @@ object RecoverExternTypes extends RecoveryStrategy {
      }.toOrderedMap
 
     val recovered = cd.copy(
-      fields = cd.fields.map(vd => vd.copy(tpe = xt.typeOps.replace(subst, vd.tpe)))
+      fields = cd.fields.map(vd => vd.copy(tpe = replaceTypes(subst, vd.tpe)))
     )
 
     val stillMissing = otherTypes.flatMap(collectMissingTypes(_, missing)).toOrderedSet
@@ -337,7 +337,7 @@ object RecoverExternTypes extends RecoveryStrategy {
       if (types.isEmpty) vd
       else {
         val subst: Map[xt.Type, xt.Type] = types.map(tp => tp -> replaceMissingType(tp, isPure = false)).toOrderedMap
-        vd.copy(tpe = xt.typeOps.replace(subst, vd.tpe), flags = (vd.flags ++ Seq(xt.Extern, xt.IsVar)).distinct).copiedFrom(vd)
+        vd.copy(tpe = replaceTypes(subst, vd.tpe), flags = (vd.flags ++ Seq(xt.Extern, xt.IsVar)).distinct).copiedFrom(vd)
       }
     }
     cd.copy(fields = fields, parents = cd.parents.filter(collectMissingTypes(_, missing).isEmpty)).copiedFrom(cd)
@@ -352,7 +352,7 @@ object RecoverExternTypes extends RecoveryStrategy {
        case ExternType(tp, isPure) => tp -> replaceMissingType(tp, isPure)
      }.toOrderedMap
 
-    val recovered = td.copy(rhs = xt.typeOps.replace(subst, td.rhs))
+    val recovered = td.copy(rhs = replaceTypes(subst, td.rhs))
     Right(recovered)
   }
 
@@ -362,6 +362,10 @@ object RecoverExternTypes extends RecoveryStrategy {
       case _ => OrderedSet.empty
     } (tpe)
   }
+
+  /** Replaces the outer types first: a missing type may have missing arguments, as in `HashMap[Class[?], A]`. */
+  private def replaceTypes(subst: Map[xt.Type, xt.Type], tpe: xt.Type): xt.Type =
+    xt.typeOps.preMap(subst.get)(tpe)
 
   private def replaceMissingType(tpe: xt.Type, isPure: Boolean): xt.Type = {
     xt.UnknownType(isPure).copiedFrom(tpe)
