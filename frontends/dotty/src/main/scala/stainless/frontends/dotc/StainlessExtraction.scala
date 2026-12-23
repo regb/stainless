@@ -58,7 +58,12 @@ class StainlessExtraction(val inoxCtx: inox.Context) {
     // Remark: the method `extractUnit` is called for each compilation unit (which corresponds more or less to a Scala file)
     // Therefore, the symbolMapping instances needs to be shared accross compilation unit.
     // Since `extractUnit` is called within the same thread, we do not need to synchronize accesses to symbolMapping.
-    val extraction = new CodeExtraction(inoxCtx, symbolMapping, exportedSymsMapping)
+    val fragmentChecker = new FragmentChecker(inoxCtx, isDependency = !isFromSource)
+    fragmentChecker.ghostPropagater(tree)
+    fragmentChecker.ghostChecker(tree)
+    fragmentChecker.checker(tree)
+
+    val extraction = new CodeExtraction(inoxCtx, symbolMapping, exportedSymsMapping, isDependency = !isFromSource, fragmentChecker.unsupported)
     import extraction._
 
     val (id, stats) = unwrapEmptyPackage(tree) match {
@@ -72,11 +77,6 @@ class StainlessExtraction(val inoxCtx: inox.Context) {
         inoxCtx.reporter.info("Empty package definition: " + file.name)
         (FreshIdentifier(file.name.replaceFirst("[.][^.]+$", "")), List.empty)
     }
-
-    val fragmentChecker = new FragmentChecker(inoxCtx)
-    fragmentChecker.ghostPropagater(tree)
-    fragmentChecker.ghostChecker(tree)
-    fragmentChecker.checker(tree)
 
     if (!fragmentChecker.hasErrors()) tryExtractUnit(extraction, file, id, stats, isFromSource)
     else None
@@ -103,8 +103,18 @@ class StainlessExtraction(val inoxCtx: inox.Context) {
       val (imports, unitClasses, unitFunctions, _, subs, classes, functions, typeDefs) = extraction.extractStatic(filteredStats)
       assert(unitFunctions.isEmpty, "Packages shouldn't contain functions")
       val xtUnit = xt.UnitDef(id, imports, unitClasses, subs, isFromSource)
+      extraction.reportUnsupportedDefinitions()
       val absolutePath = Option(file.jpath).map(_.toAbsolutePath.toString).getOrElse(file.path)
-      Some(ExtractedUnit(absolutePath, xtUnit, classes, functions, typeDefs))
+      if (isFromSource) Some(ExtractedUnit(absolutePath, xtUnit, classes, functions, typeDefs))
+      else {
+        // The contracts of a dependency are used, and not verified again. What it refers to may be unsupported,
+        // which `frontend.Recovery` tolerates
+        def flagged(flags: Seq[xt.Flag]) = (flags ++ Seq(xt.Library, frontend.Recovery.FromDependency)).distinct
+        Some(ExtractedUnit(absolutePath, xtUnit,
+          classes.map(cd => cd.copy(flags = flagged(cd.flags)).copiedFrom(cd)),
+          functions.map(fd => fd.copy(flags = flagged(fd.flags)).copiedFrom(fd)),
+          typeDefs.map(td => td.copy(flags = flagged(td.flags)).copiedFrom(td))))
+      }
     } catch {
       case UnsupportedCodeException(pos, msg) =>
         inoxCtx.reporter.error(pos, msg)
