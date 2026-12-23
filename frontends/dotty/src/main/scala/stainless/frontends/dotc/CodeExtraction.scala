@@ -543,9 +543,9 @@ class CodeExtraction(inoxCtx: inox.Context,
     given pos: SourcePosition = tr.sourcePos
     val ct = xt.ClassType(getIdentifier(sym.moduleClass), Seq.empty).setPos(pos)
     val outer = stripInlineMarkers(tr) match {
-      case Select(qual, _) => Some(extractTree(qual))
+      case Select(qual, _) => Some(castToSelfType(extractTree(qual), qual.tpe, sym))
       case t => t.tpe match {
-        case TermRef(prefix, _) => extractPath(prefix)
+        case TermRef(prefix, _) => extractPath(prefix).map(castToSelfType(_, prefix, sym))
         case _ => None
       }
     }
@@ -596,9 +596,42 @@ class CodeExtraction(inoxCtx: inox.Context,
         st.widenDealias.classSymbols.filterNot(c => cls.derivesFrom(c)) match {
           case Seq() => None
           case Seq(self) if self.derivesFrom(cls) && self.typeParams.isEmpty && cls.typeParams.isEmpty => Some(self)
-          case _ => outOfSubsetError(pos, s"Stainless only supports self types that are a subclass of the class (${st.show} in ${cls.name.show})")
+          // `this` is cast to a part of the self type when it is used, see `selfTypePart`
+          case _ => None
         }
     }
+
+  /** The part of the self type of the class of `prefix` that has the member `sym`, if `prefix` is `this`, and `sym`
+    * is not a member of its class.
+    *
+    * The self type `A & B` of a class `T` does not have to be related to `T`. Within `T`, `this.m` stands for
+    * `this.asInstanceOf[A].m` when `m` is a member of `A`: the Scala compiler ensures that every concrete subclass
+    * of `T` is a subclass of `A` as well. (For a self type that is a subclass of `T`, see `selfTypeClass`.)
+    */
+  private def selfTypePart(prefix: Type, sym: Symbol): Option[Type] = prefix match {
+    case tt: ThisType if sym.exists && sym.owner.isClass && !(tt.cls `is` ModuleClass) && !tt.cls.derivesFrom(sym.owner) =>
+      def parts(tp: Type): Seq[Type] = tp.widenDealias match {
+        case AndType(l, r) => parts(l) ++ parts(r)
+        case tp => Seq(tp)
+      }
+      val self = tt.cls.givenSelfType
+      if (self.exists) parts(self).find(_.derivesFrom(sym.owner)) else None
+    case _ => None
+  }
+
+  /** `thiss`, which is `this` in the class of `prefix`, as the receiver of its member `sym` (see `selfTypePart`). */
+  private def castToSelfType(thiss: xt.Expr, prefix: Type, sym: Symbol, isType: Boolean = false)(using dctx: DefContext, pos: SourcePosition): xt.Expr = {
+    val part = prefix match {
+      case tt: ThisType if selfTypeClass(tt.cls).isDefined => None // `this` has its self type already
+      case _ => selfTypePart(prefix, sym)
+    }
+    part.map(extractType(_)(using dctx.setResolveTypes(true), pos)) match {
+      case Some(ct: xt.ClassType) =>
+        val cast = xt.AsInstanceOf(thiss, ct).setPos(pos)
+        if (isType) cast else xt.Assume(xt.IsInstanceOf(thiss, ct).setPos(pos), cast).setPos(pos)
+      case _ => thiss
+    }
+  }
 
   /** `this` within the class `cls` of type `ct`, which has the type of the self type of `cls` if any. */
   private def extractThis(cls: Symbol, ct: xt.ClassType)(using pos: SourcePosition): xt.Expr =
@@ -611,7 +644,7 @@ class CodeExtraction(inoxCtx: inox.Context,
   private def memberClassType(ct: xt.ClassType, cls: Symbol, prefix: Type)(using dctx: DefContext, pos: SourcePosition): xt.Type =
     if (!isMemberClass(cls)) ct
     else extractPath(prefix) match {
-      case Some(path) => xt.PathType(path, ct).setPos(pos)
+      case Some(path) => xt.PathType(castToSelfType(path, prefix, cls), ct).setPos(pos)
       // The outer instance gives the type arguments of the enclosing classes (see `stainless.extraction.xlang.MemberClasses`)
       case None if cls.ownersIterator.drop(1).takeWhile(_.isClass).exists(_.typeParams.nonEmpty) =>
         outOfSubsetError(pos, s"Stainless does not support the type ${prefix.show}#${cls.name.show} of a member class of a generic class without a stable path")
@@ -2290,7 +2323,7 @@ class CodeExtraction(inoxCtx: inox.Context,
       val cls = tpe.classSymbol
       extractType(tpe).stripToplevelRefinement match {
         case ct: xt.ClassType =>
-          val outer = extractPath(typePrefix(tpe)).getOrElse(
+          val outer = extractPath(typePrefix(tpe)).map(castToSelfType(_, typePrefix(tpe), cls)).getOrElse(
             outOfSubsetError(tr, s"Stainless cannot determine the outer instance of ${cls.name.show} in ${tr.show}"))
           xt.PathClassConstructor(outer, ct, args map extractTree)
         case _ => outOfSubsetError(tr, "Unexpected constructor " + tr.show + "   " + tpe.show)
@@ -2618,11 +2651,11 @@ class CodeExtraction(inoxCtx: inox.Context,
           xt.ApplyLetRec(id, tparams.map(_.tp), tpe, tps map extractType, extractArgs(sym, args)).setPos(tr.sourcePos)
       }
 
-    case Some(lhs) => stripAnnotationsExceptStrictBV(extractType(receiverType(lhs.tpe))(using dctx.setResolveTypes(true), lhs.sourcePos)).stripToplevelRefinement match {
+    case Some(lhs) => stripAnnotationsExceptStrictBV(extractType(receiverType(selfTypePart(lhs.tpe, sym).getOrElse(lhs.tpe)))(using dctx.setResolveTypes(true), lhs.sourcePos)).stripToplevelRefinement match {
       case ct: (xt.ClassType | xt.LocalClassType) =>
         val isCtorField = (sym `is` ParamAccessor) || (sym `is` CaseAccessor)
         val isNonCtorField = sym.isField && !isCtorField
-        val exLhs = extractTree(lhs)
+        val exLhs = castToSelfType(extractTree(lhs), lhs.tpe, sym)(using dctx, lhs.sourcePos)
         if (isCtorField) {
           // For constructor field, we issue a field selection.
           assert(args.isEmpty)
@@ -3316,7 +3349,7 @@ class CodeExtraction(inoxCtx: inox.Context,
         extractType(tr.widenDealiasKeepRefiningAnnots)(using dctx.setResolveTypes(tr != tr.widenDealiasKeepRefiningAnnots), pos)
 
       case tr @ TypeRef(prefix, _) if tr.symbol.isAbstractOrAliasType || tr.symbol.isOpaqueAlias =>
-        val selector = extractPrefix(prefix)
+        val selector = extractPrefix(prefix, tr.symbol)
         xt.TypeApply(xt.TypeSelect(selector, getIdentifier(tr.symbol)), Seq.empty)
 
       // As for the unapplied opaque alias case above: opaque aliases must be
@@ -3330,7 +3363,7 @@ class CodeExtraction(inoxCtx: inox.Context,
         extractType(at.derivedAppliedType(tr.widenDealiasKeepRefiningAnnots, args))(using dctx.setResolveTypes(tr != tr.widenDealiasKeepRefiningAnnots), pos)
 
       case AppliedType(tr @ TypeRef(prefix, _), args) if tr.symbol.isAbstractOrAliasType || tr.symbol.isOpaqueAlias =>
-        val selector = extractPrefix(prefix)
+        val selector = extractPrefix(prefix, tr.symbol)
         xt.TypeApply(xt.TypeSelect(selector, getIdentifier(tr.symbol)), args map extractType)
 
       case tt: ThisType =>
@@ -3443,7 +3476,7 @@ class CodeExtraction(inoxCtx: inox.Context,
         }
     }).setPos(pos)
 
-  private def extractPrefix(prefix: Type)(using dctx: DefContext, pos: SourcePosition): Option[xt.Expr] = {
+  private def extractPrefix(prefix: Type, member: Symbol)(using dctx: DefContext, pos: SourcePosition): Option[xt.Expr] = {
     val sym = prefix match {
       case t: TermRef => t.symbol
       case t: ThisType => t.tref.symbol
@@ -3456,7 +3489,8 @@ class CodeExtraction(inoxCtx: inox.Context,
         val id = getIdentifier(sym)
         dctx.localClasses.get(id) match {
           case Some(lcd) => Some(xt.LocalThis(extractType(thiss).asInstanceOf[xt.LocalClassType]))
-          case None => Some(extractThis(thiss.cls, extractType(thiss).asInstanceOf[xt.ClassType]))
+          case None => 
+            Some(castToSelfType(extractThis(thiss.cls, extractType(thiss).asInstanceOf[xt.ClassType]), thiss, member, isType = true))
         }
       case _: SingletonType =>
         dctx.vars.get(sym).map(e => e())

@@ -535,6 +535,14 @@ class TypeEncoding(override val s: Trees, override val t: Trees)
       case (_, t1, t2) if parametricHierarchyOf(t1).isDefined && hierarchyOf(t1) == hierarchyOf(t2) && scope.converters.isEmpty =>
         hierarchyConversion(e, hierarchyOf(t1).get, classArgs(t1), classArgs(t2))
 
+      // Only an unknown object may be an instance of classes of two hierarchies (see `instanceOf`)
+      case (_, t1, t2: s.ClassType) if (hierarchyOf(t1), hierarchyOf(t2)) match {
+        case (Some(from), Some(to)) => from != to && scope.context.hasUnknowns(from) && scope.context.mayBeUnknown(t2.id)
+        case _ => false
+      } =>
+        val (from, to) = (hierarchyOf(t1).get, hierarchyOf(t2).get)
+        moveUnknown(e, Some(from), Some(to), sortArgs(from, t1), sortArgs(to, t2))(using scope.context)
+
       case (_, s.ADTType(id1, tps1), s.ADTType(id2, tps2)) if id1 == id2 && scope.converters.isEmpty && scope.context.isRegular(id1) =>
         sortConversion(e, id1, tps1, tps2)
 

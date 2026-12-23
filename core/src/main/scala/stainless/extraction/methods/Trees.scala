@@ -77,15 +77,24 @@ trait Trees extends throwing.Trees { self =>
     }
   }
 
+  /** Instantiates `this.T` for an instance of `thisType`. The `this` of an enclosing class is another instance. */
   private class InstantiateThis(override val s: self.type,
-                                      override val t: self.type,
-                                      thisType: ClassType) extends oo.ConcreteTreeTransformer(s, t) {
+                                override val t: self.type,
+                                thisType: ClassType)(using symbols: Symbols) extends oo.ConcreteTreeTransformer(s, t) {
 
-    def this(thisType: ClassType) = this(self, self, thisType)
+    def this(thisType: ClassType)(using Symbols) = this(self, self, thisType)
+
+    private val thisIds: Set[Identifier] =
+      symbols.lookupClass(thisType.id).toSeq.flatMap(cd => cd.id +: cd.ancestors.map(_.id)).toOrderedSet
 
     override def transform(tpe: Type): Type = tpe match {
-      case TypeSelect(Some(This(_)), sel) =>
+      case TypeSelect(Some(This(ct)), sel) if thisIds(ct.id) =>
         super.transform(TypeSelect(Some(This(thisType)), sel))
+
+      // A part `part` of the self type of `ct`, which `thisType` may extend
+      case TypeSelect(Some(AsInstanceOf(This(ct), part: ClassType)), sel) if thisIds(ct.id) =>
+        val thiss = This(thisType)
+        super.transform(TypeSelect(Some(if (thisIds(part.id)) thiss else AsInstanceOf(thiss, part)), sel))
 
       case _ => super.transform(tpe)
     }
