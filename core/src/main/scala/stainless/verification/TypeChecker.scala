@@ -499,6 +499,22 @@ class TypeChecker(val program: StainlessProgram, val context: inox.Context, val 
     vd.copy(tpe = baseType(sort, vd.tpe)).setPos(vd)
   }
 
+  /** The condition `e` without the values that it does not use, such as those of the arguments of earlier calls. This only
+    * removes facts. */
+  private def withoutUnusedValues(e: Expr): Expr = exprOps.postMap {
+    case Let(vd, value, body) if !exprOps.variablesOf(body)(vd.toVariable) &&
+        !exprOps.exists { case _: Assume => true case _ => false } (value) => Some(body)
+    case _ => None
+  } (e)
+
+  /** With --modular, only the assertions of the program are lemmas for what follows. The checks of contracts follow
+    * from the context, which they would only make larger.
+    */
+  private def afterAssert(tc: TypingContext, cond: Expr, optErr: Option[String]): TypingContext = {
+    val isLemma = !context.options.findOptionOrDefault(frontend.optModular) || optErr.forall(Set("assert", "require"))
+    if (isLemma) tc.withTruth(cond) else tc
+  }
+
   /** The `inferType` function succeeds by returning a type for `e` and a
     * sequence of verification conditions to be checked. If it fails to infer a
     * type, it emits a `TypeCheckingException`.
@@ -935,7 +951,7 @@ class TypeChecker(val program: StainlessProgram, val context: inox.Context, val 
       case Assert(cond, optErr, body) =>
         val kind = VCKind.fromErr(optErr)
         val tr = checkType(tc.withVCKind(kind).setPos(cond), cond, TrueBoolean())
-        val (tpe, tr2) = inferType(tc.withTruth(cond), body)
+        val (tpe, tr2) = inferType(afterAssert(tc, cond, optErr), body)
         (tpe, tr ++ tr2)
 
       // NOTE: `require` clauses in functions are type-checked in `checkType(FunDef)`, but since
@@ -1227,7 +1243,10 @@ class TypeChecker(val program: StainlessProgram, val context: inox.Context, val 
       return TyperResult.valid
     }
 
-    val conditions = exprs.map(vcFromContext(tc.termVariables, _))
+    val conditions = exprs.map { e =>
+      val condition = vcFromContext(tc.termVariables, e)
+      if (context.options.findOptionOrDefault(frontend.optModular)) withoutUnusedValues(condition) else condition
+    }
 
     val vcs: Seq[StainlessVC] = conditions.map(condition => StainlessVC(
       condition,
@@ -1334,7 +1353,7 @@ class TypeChecker(val program: StainlessProgram, val context: inox.Context, val 
         val kind = VCKind.fromErr(optErr)
         checkType(tc, cond, BooleanType()) ++
         buildVC(tc.withVCKind(kind).setPos(cond), cond) ++
-        checkType(tc.withTruth(cond), body, tpe)
+        checkType(afterAssert(tc, cond, optErr), body, tpe)
 
       case (m: MatchExpr, _) => checkType(tc, matchToIfThenElse(e, false), tpe)
 

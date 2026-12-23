@@ -25,6 +25,20 @@ import inox.collections.*
     */
   object optBatchedProgram extends inox.FlagOptionDef("batched", false)
 
+  /** Verify each method on its own, against the contracts of those that it calls. */
+  object optModular extends inox.FlagOptionDef("modular", false)
+
+  /** Assert false at the end of each method: no such assertion should be valid, unless the end is never reached. */
+  object optModularVacuity extends inox.FlagOptionDef("modular-vacuity", false)
+
+  /** The version of Scala whose syntax the program uses, for instance 3.3 for `A with B` types. */
+  object optSourceVersion extends inox.OptionDef[Option[String]] {
+    val name = "source-version"
+    val default = None
+    val parser = input => Some(Some(input))
+    val usageRhs = "VERSION"
+  }
+
   object optClasspath extends inox.OptionDef[Option[String]] {
     val name = "classpath"
     val default = None

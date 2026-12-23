@@ -33,6 +33,10 @@ object StaticChecks {
   @library
   def require(@ghost pred: => Boolean, msg: => String): Unit = ()
 
+  /** With `--modular`, `pred` is trusted to hold from here on. It has no effect otherwise, nor when the program runs. */
+  @library
+  def assume(@ghost pred: => Boolean): Unit = ()
+
   @library
   def assert(@ghost pred: => Boolean): Unit = ()
 

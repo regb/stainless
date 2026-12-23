@@ -188,7 +188,12 @@ object DottyCompiler {
           val extraCps = ctx.options.findOptionOrDefault(frontend.optClasspath).toSeq
           val cps = (extraCps ++ Seq(stainlessLib, scala213Lib, scala3Lib)).distinct.mkString(java.io.File.pathSeparator)
           val flags = Seq("-Yretain-trees", "-color:never", "-language:implicitConversions", "-language:experimental.qualifiedTypes", "-language:experimental.qualifiedTypes.silent", "-language:experimental.erasedDefinitions", "-Yqualified-types-anf", "-Wsafe-init", s"-cp:$cps") // -Ysafe-init is deprecated (SAM 21.08.2024)
-          allCompilerArguments(ctx, compilerArgs) ++ flags
+          val source = ctx.options.findOptionOrDefault(frontend.optSourceVersion).toSeq.map("-source:" + _)
+          // The compiled library is enough for the annotations
+          val files = if (ctx.options.findOptionOrDefault(frontend.optModular)) extraCompilerArguments ++ compilerArgs else allCompilerArguments(ctx, compilerArgs)
+          // In the syntax of qualified types, `with` starts a qualifier, and `A with B` is not a type
+          val all = files ++ flags ++ source
+          if (ctx.options.findOptionOrDefault(frontend.optModular)) all.filterNot(f => f == "-Wsafe-init" || f.contains("qualifiedTypes") || f.contains("qualified-types")) else all
         }
         val compiler: DottyCompiler = new DottyCompiler(ctx, this.callback)
 

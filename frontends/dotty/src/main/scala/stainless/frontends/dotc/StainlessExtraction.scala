@@ -55,6 +55,14 @@ class StainlessExtraction(val inoxCtx: inox.Context) {
     exportedSymsMapping: ExportedSymbolsMapping,
     isFromSource: Boolean,
   )(using ctx: DottyContext): Option[ExtractedUnit] = {
+    if (inoxCtx.options.findOptionOrDefault(frontend.optModular)) {
+      if (!isFromSource) return None
+      val (functions, checks) = new ModularExtraction(inoxCtx).extract(tree)
+      inoxCtx.reporter.info(s"${file.name}: $checks conditions to verify")
+      val path = Option(file.jpath).map(_.toAbsolutePath.toString).getOrElse(file.path)
+      val unit = xt.UnitDef(FreshIdentifier(file.name.replaceFirst("[.][^.]+$", "")), Seq.empty, Seq.empty, Seq.empty, true)
+      return Some(ExtractedUnit(path, unit, Seq.empty, functions, Seq.empty))
+    }
     // Remark: the method `extractUnit` is called for each compilation unit (which corresponds more or less to a Scala file)
     // Therefore, the symbolMapping instances needs to be shared accross compilation unit.
     // Since `extractUnit` is called within the same thread, we do not need to synchronize accesses to symbolMapping.

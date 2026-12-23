@@ -54,6 +54,11 @@ object contracts {
     * result. See [[requires]]. */
   @ignore
   class ensures(postcondition: Any) extends StaticAnnotation
+
+  /** The annotated method only calls the functions that it takes, or evaluates its by-name parameters, before it
+    * returns. Used by `--modular`. */
+  @ignore
+  class immediate extends StaticAnnotation
 }
 
 /** Keeps the annotated definition for GenC, which verification ignores or treats as `@extern`.
