@@ -43,6 +43,7 @@ package object xlang {
       private def keepFlag(flag: s.Flag): Boolean = flag match {
         case s.Ignore | s.GencVisible | s.StrictBV | s.IsObject | s.IsMemberOf(_) | s.IsTrait | s.SelfType(_) => false
         case s.Annotation("outerAccessor", Seq()) => false
+        case s.Annotation("fromDependency" | "opaqueDependency", Seq()) => false // see `frontend.Recovery`
         case _ => true
       }
 

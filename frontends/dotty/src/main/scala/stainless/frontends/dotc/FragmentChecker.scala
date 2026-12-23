@@ -35,20 +35,39 @@ import scala.collection.mutable
  *    but we don't report the errors in synthetic code. This is harmless and the ghost code will be
  *    removed as usual
  *
+ * The code of a compiled dependency (`isDependency`) may use any feature of Scala: instead of reporting an
+ * error, the checker collects the definitions that are not supported in [[unsupported]].
+ *
  * This class mutates some symbols by adding the @ghost annotation (see cases above). The AST is not changed.
  */
-class FragmentChecker(inoxCtx: inox.Context)(using override val dottyCtx: DottyContext) extends ASTExtractors {
+class FragmentChecker(inoxCtx: inox.Context, isDependency: Boolean = false)(using override val dottyCtx: DottyContext) extends ASTExtractors {
 
   import ExpressionExtractors._
   import StructuralExtractors._
 
   private val errors = mutable.LinkedHashSet.empty[(Int, Int, String)]
 
+  // The innermost class, or member of a class or object, that is being checked
+  private var definition: Symbol = NoSymbol
+  private val unsupportedDefs = mutable.LinkedHashSet.empty[Symbol]
+
+  /** The definitions of a compiled dependency that Stainless does not support. */
+  def unsupported: Set[Symbol] = unsupportedDefs.toOrderedSet
+
+  private def within[T](sym: Symbol)(f: => T): T = {
+    val old = definition
+    definition = sym
+    try f finally definition = old
+  }
+
   /**
    * Report an error, unless there is already an error with the same message reported in an enclosing position.
    */
   private def reportError(pos: SourcePosition, msg: String): Unit = {
-    if (!pos.span.exists) {
+    if (isDependency && definition.exists) {
+      inoxCtx.reporter.debug(pos, s"${definition.showFullName}: $msg")(using frontend.DebugSectionFrontend)
+      unsupportedDefs += definition
+    } else if (!pos.span.exists) {
       inoxCtx.reporter.error(pos, msg)
     } else if (!errorsEnclosing(pos.start, pos.end)(msg)) {
       inoxCtx.reporter.error(pos, msg)
@@ -615,7 +634,12 @@ class FragmentChecker(inoxCtx: inox.Context)(using override val dottyCtx: DottyC
       case _ => ()
     }
 
-    override def traverse(tree: tpd.Tree)(using ctx: DottyContext): Unit = {
+    override def traverse(tree: tpd.Tree)(using ctx: DottyContext): Unit = tree match {
+      case md: tpd.MemberDef if md.symbol.exists && md.symbol.owner.isClass => within(md.symbol)(check(tree))
+      case _ => check(tree)
+    }
+
+    private def check(tree: tpd.Tree)(using ctx: DottyContext): Unit = {
       val sym = tree.symbol
       if (sym.exists) {
         // exit early if it's a subtree we shouldn't validate
@@ -674,24 +698,25 @@ class FragmentChecker(inoxCtx: inox.Context)(using override val dottyCtx: DottyC
             }
 
           val template = cd.rhs.asInstanceOf[tpd.Template]
-          checkTemplateStatements(template, isObject = false)
+          // The initialisers of the classes of a dependency are ignored
+          if (!isDependency) checkTemplateStatements(template, isObject = false)
           traverse(template.constr)
           template.body.foreach {
             case nested @ ExClassDef() if sym `is` ModuleClass =>
-              reportError(nested.sourcePos, "Classes cannot be defined within case objects")
+              within(nested.symbol)(reportError(nested.sourcePos, "Classes cannot be defined within case objects"))
             case nested @ ExClassDef() if !sym.owner.isClass =>
-              reportError(nested.sourcePos, "Classes cannot be defined within local classes")
+              within(nested.symbol)(reportError(nested.sourcePos, "Classes cannot be defined within local classes"))
             case nested @ ExClassDef() if sym `is` Case =>
               // Case classes compare structurally, while outer instances are compared by reference
-              reportError(nested.sourcePos, "Classes cannot be defined within case classes")
+              within(nested.symbol)(reportError(nested.sourcePos, "Classes cannot be defined within case classes"))
             // Member objects (see `stainless.extraction.xlang.MemberClasses`), case objects are matched as classes above
             case nested @ ExObjectDef() if !(nested.symbol `is` Synthetic) =>
               if (sym `is` ModuleClass)
-                reportError(nested.sourcePos, "Objects cannot be defined within case objects")
+                within(nested.symbol)(reportError(nested.sourcePos, "Objects cannot be defined within case objects"))
               else if (!sym.owner.isClass)
-                reportError(nested.sourcePos, "Objects cannot be defined within local classes")
+                within(nested.symbol)(reportError(nested.sourcePos, "Objects cannot be defined within local classes"))
               else if (sym `is` Case)
-                reportError(nested.sourcePos, "Objects cannot be defined within case classes")
+                within(nested.symbol)(reportError(nested.sourcePos, "Objects cannot be defined within case classes"))
               else
                 traverse(nested)
             case tr => traverse(tr)
