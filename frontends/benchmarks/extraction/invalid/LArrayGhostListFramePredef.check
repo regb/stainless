@@ -1,0 +1,3 @@
+[ Error  ] LArrayGhostListFramePredef.scala:13:35: Cannot access a ghost symbol outside of a ghost context. [ stainless.lang.old[LArrayGhostListFramePredef.Box](this).a.toList in method $anonfun ]
+               }.ensuring(_ => a.toList() == old(this).a.toList())
+                                             ^^^^^^^^^^^^^^^^^^
