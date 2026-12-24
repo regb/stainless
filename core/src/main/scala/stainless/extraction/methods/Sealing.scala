@@ -76,6 +76,10 @@ class Sealing(override val s: Trees)(override val t: s.type)
           lnfm -- methods.map(_.symbol) ++ newMethods
       }.values.toOrderedSet
 
+    /** The methods of the ancestors of `cd` that its method `id` overrides, from the closest ancestor. */
+    def overridden(cd: ClassDef, id: SymbolIdentifier): Seq[SymbolIdentifier] =
+      (cd +: cd.ancestors.map(_.cd)).flatMap(_.methods).filter(oid => oid.symbol == id.symbol && oid != id).distinct
+
     val lnfm: Map[ClassDef, Set[SymbolIdentifier]] = {
       symbols.classes.map { case (cid, cd) =>
         cd -> latestNonFinalMethods(cd)
@@ -93,7 +97,7 @@ class Sealing(override val s: Trees)(override val t: s.type)
     val symbols = context.symbols
     ClassKey(cd) + ValueKey(context.mustAddSubclass(cd)) + ValueKey(context.isMutable(cd)) + SetKey(
       if (context.mustAddSubclass(cd))
-        context.lnfm(cd).toOrderedSet[Identifier]
+        context.lnfm(cd).flatMap(id => id +: context.overridden(cd, id)).toOrderedSet[Identifier]
       else
         OrderedSet[Identifier]()
     )(using symbols)
@@ -189,10 +193,48 @@ class Sealing(override val s: Trees)(override val t: s.type)
         }
       }
 
+      // What the methods of the ancestors ensure, which the override `fd` may not repeat, but has to satisfy when their
+      // preconditions hold. The result is a function of the result of `fd`.
+      def inheritedPostconditions(fd: FunDef): Seq[Expr => Expr] =
+        context.overridden(cd, fd.id.asInstanceOf[SymbolIdentifier]).flatMap { oid =>
+          val ofd = getInstantiator(symbols.getFunction(oid)).transform(exprOps.freshenSignature(symbols.getFunction(oid)))
+          val (specs, _) = deconstructSpecs(ofd.fullBody)
+          if (!specs.exists(_.isInstanceOf[Postcondition]) || ofd.params.size != fd.params.size || ofd.tparams.size != fd.tparams.size) None
+          else {
+            val types = new typeOps.TypeInstantiator((ofd.typeArgs zip fd.typeArgs).toOrderedMap)
+            val params = (ofd.params.map(vd => types.transform(vd).toVariable) zip fd.params.map(_.toVariable)).toOrderedMap
+            Some((res: Expr) => {
+              val ensured = specs.foldRight(BooleanLiteral(true).setPos(fd): Expr) {
+                case (LetInSpec(vd, e), rest) => Let(vd, e, rest).setPos(fd)
+                case (Precondition(pred), rest) => Implies(pred, rest).setPos(fd)
+                case (Postcondition(Lambda(Seq(vd), post)), rest) => And(Let(vd, res, post).setPos(fd), rest).setPos(fd)
+                case (_, rest) => rest
+              }
+              exprOps.replaceFromSymbols(params, types.transform(exprOps.freshenLocals(ensured)))
+            })
+          }
+        }
+
+      // The specification of the override of `fd` in the dummy subclass
+      def dummySpecs(fd: FunDef): Seq[Specification] = {
+        val (specs, _) = deconstructSpecs(fd.fullBody)
+        val inherited = inheritedPostconditions(fd)
+        def ensured(res: Expr): Expr = inherited.map(_(res)).reduceLeft((a, b) => And(a, b).setPos(fd))
+        if (inherited.isEmpty) specs
+        else if (specs.exists(_.isInstanceOf[Postcondition])) specs.map {
+          case Postcondition(Lambda(Seq(vd), post)) =>
+            Postcondition(Lambda(Seq(vd), And(post, ensured(vd.toVariable)).setPos(fd)).setPos(fd)).setPos(fd)
+          case spec => spec
+        } else {
+          val vd = ValDef.fresh("res", fd.returnType).setPos(fd)
+          specs :+ Postcondition(Lambda(Seq(vd), ensured(vd.toVariable)).setPos(fd)).setPos(fd)
+        }
+      }
+
       // The dummy subclass assumes the postconditions of `cd`, which may be unsatisfiable, so its
       // invariant `inhabited[T]()` lets the solver make it empty
       val hasContracts = methods.exists { id =>
-        deconstructSpecs(symbols.getFunction(id).fullBody)._1.exists(_.isInstanceOf[Postcondition])
+        dummySpecs(symbols.getFunction(id)).exists(_.isInstanceOf[Postcondition])
       }
 
       // Create a dummy subclass for the current class
@@ -245,7 +287,7 @@ class Sealing(override val s: Trees)(override val t: s.type)
       val dummyFunOverrides = methods.map { id =>
         val fd = symbols.getFunction(id)
         val instantiator = getInstantiator(fd)
-        val (specs, _) = deconstructSpecs(fd.fullBody)
+        val specs = dummySpecs(fd)
 
         val dummy = exprOps.freshenSignature(fd.copy(
           id = ast.SymbolIdentifier(id.symbol),
