@@ -39,6 +39,14 @@ trait CallBack {
   def apply(file: String, unit: xt.UnitDef, classes: Seq[xt.ClassDef], functions: Seq[xt.FunDef], typeDefs: Seq[xt.TypeDef]): Unit
   def endExtractions(): Unit
 
+  /** Gives a part of the program, its definitions if they are supported, and the functions that verify it against
+    * contracts only. */
+  def part(part: ContractsOnly.Part, extracted: Either[ContractsOnly.Reason, (Seq[xt.ClassDef], Seq[xt.FunDef], Seq[xt.TypeDef])],
+           contracts: Seq[xt.FunDef]): Unit = ()
+
+  /** States that the part at this position can only be verified against contracts, or all of them if it is unknown. */
+  def unsupported(reason: ContractsOnly.Reason): Unit = ()
+
   def stop(): Unit // Blocking "stop".
 
   def join(): Unit // Wait until all tasks have finished.

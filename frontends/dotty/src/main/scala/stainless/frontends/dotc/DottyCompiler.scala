@@ -52,7 +52,8 @@ class DottyCompiler(ctx: inox.Context, callback: CallBack) extends Compiler {
 
     // This method id called for every compilation unit, and in the same thread.
     override def run(using dottyCtx: DottyContext): Unit =
-      extraction.extractUnit(exportedSymsMapping).foreach(extracted =>
+      if (ctx.options.findOptionOrDefault(frontend.optAllowUnsupported)) extraction.extractParts(exportedSymsMapping, callback)
+      else extraction.extractUnit(exportedSymsMapping).foreach(extracted =>
         callback(extracted.file, extracted.unit, extracted.classes, extracted.functions, extracted.typeDefs))
 
     override def runOn(units: List[CompilationUnit])(using dottyCtx: DottyContext): List[CompilationUnit] = {
@@ -93,9 +94,15 @@ private class DottyDriver(args: Seq[String], compiler: DottyCompiler, reporter: 
     else process(args.toArray, reporter)
 }
 
-private class SimpleReporter(val reporter: inox.Reporter) extends DottyReporter {
+private class SimpleReporter(val reporter: inox.Reporter, callback: CallBack, allowUnsupported: Boolean) extends DottyReporter {
 
   override def doReport(dia: Diagnostic)(using DottyContext): Unit = {
+    // The checker of initialization can't read all programs. The usual verification relies on it, that against contracts
+    // does not
+    if (allowUnsupported && (isSafeInitWarning(dia) || dia.message.contains("is missing a concrete super implementation"))) {
+      callback.unsupported((if (dia.pos.exists) inoxPosition(dia.pos) else inox.utils.NoPosition, dia.msg.message))
+      return
+    }
     // For -Ysafe-init warning messages, raise the level to error
     val level = if (isSafeInitWarning(dia)) ERROR else dia.level
     printMessage(dia.pos, dia.msg.message, level)
@@ -118,14 +125,15 @@ private class SimpleReporter(val reporter: inox.Reporter) extends DottyReporter 
       throw new Exception("Severity should be one of ERROR, WARNING, INFO")
   }
 
+  private def inoxPosition(pos: SourcePosition) = // Lines and column starts from 0 for Dotty
+    inox.utils.OffsetPosition(pos.line + 1, pos.column + 1, pos.point, pos.source.file.file)
+
   /** Prints the message with the given position indication. */
   private def printMessage(pos: SourcePosition, msg: String, severity: Int): Unit = {
     if (!pos.exists) {
       printMessage(msg, inox.utils.NoPosition, severity)
     } else {
-      // Lines and column starts from 0 for Dotty
-      val lpos = inox.utils.OffsetPosition(pos.line + 1, pos.column + 1, pos.point, pos.source.file.file)
-      printMessage(msg, lpos, severity)
+      printMessage(msg, inoxPosition(pos), severity)
     }
   }
 
@@ -196,7 +204,7 @@ object DottyCompiler {
         }
         val compiler: DottyCompiler = new DottyCompiler(ctx, this.callback)
 
-        val driver = new DottyDriver(args, compiler, new SimpleReporter(ctx.reporter))
+        val driver = new DottyDriver(args, compiler, new SimpleReporter(ctx.reporter, this.callback, ctx.options.findOptionOrDefault(frontend.optAllowUnsupported)))
 
         override val sources = driver.files
 

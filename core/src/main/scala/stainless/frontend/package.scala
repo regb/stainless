@@ -25,6 +25,12 @@ import inox.collections.*
     */
   object optBatchedProgram extends inox.FlagOptionDef("batched", false)
 
+  /** Verify the classes that Stainless does not support against contracts only, see [[ContractsOnly]]. */
+  object optAllowUnsupported extends inox.FlagOptionDef("allow-unsupported", false)
+
+  /** Assert false at the end of the methods of these classes: no such assertion should be valid, unless the end is never reached. */
+  object optVacuity extends inox.FlagOptionDef("vacuity", false)
+
   /** The version of Scala whose syntax the program uses, for instance 3.3 for `A with B` types. */
   object optSourceVersion extends inox.OptionDef[Option[String]] {
     val name = "source-version"
@@ -102,6 +108,8 @@ import inox.collections.*
       new SplitCallBack(activeComponents)
     }
     ctx.options.findOption(optExportXLang) match {
+      case Some(_) if ctx.options.findOptionOrDefault(optAllowUnsupported) =>
+        ctx.reporter.fatalError("--export-xlang can't be used with --allow-unsupported")
       case Some(path) => new XLangExport(ctx, path, callback)
       case None => callback
     }
@@ -109,6 +117,7 @@ import inox.collections.*
 
   private def batchSymbols(activeComponents: Seq[Component])(using ctx: inox.Context): Boolean = {
     ctx.options.findOptionOrDefault(optBatchedProgram) ||
+    ctx.options.findOptionOrDefault(optAllowUnsupported) ||
     activeComponents.exists(OrderedSet(genc.GenCComponent, testgen.ScalaTestGenComponent, testgen.GenCTestGenComponent).contains) ||
     ctx.options.findOptionOrDefault(optKeep).nonEmpty
   }

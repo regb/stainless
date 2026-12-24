@@ -30,6 +30,16 @@ class mkTest extends Annotation
 @ignore @field @getter @setter @param
 class extern extends Annotation
 
+/** Used by `--allow-unsupported`. */
+@ignore
+object contracts {
+
+  /** The annotated method only calls the functions that it takes, or evaluates its by-name parameters, before it
+    * returns. */
+  @ignore
+  class immediate extends StaticAnnotation
+}
+
 /** Keeps the annotated definition for GenC, which verification ignores or treats as `@extern`.
   *
   *  - `@ignore @gencVisible`: the definition is removed for verification, but compiled by GenC. On a constructor
