@@ -25,6 +25,14 @@ import inox.collections.*
     */
   object optBatchedProgram extends inox.FlagOptionDef("batched", false)
 
+  /** The version of Scala whose syntax the program uses, for instance 3.3 for `A with B` types. */
+  object optSourceVersion extends inox.OptionDef[Option[String]] {
+    val name = "source-version"
+    val default = None
+    val parser = input => Some(Some(input))
+    val usageRhs = "VERSION"
+  }
+
   object optClasspath extends inox.OptionDef[Option[String]] {
     val name = "classpath"
     val default = None
