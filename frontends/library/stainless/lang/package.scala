@@ -110,6 +110,24 @@ package object lang {
   @ignore def forall[A,B,C](p: (A,B,C) => Boolean): Boolean = sys.error("Can't execute quantified proposition")
   @ignore def forall[A,B,C,D](p: (A,B,C,D) => Boolean): Boolean = sys.error("Can't execute quantified proposition")
   @ignore def forall[A,B,C,D,E](p: (A,B,C,D,E) => Boolean): Boolean = sys.error("Can't execute quantified proposition")
+  @ignore def forall[A,B,C,D,E,F](p: (A,B,C,D,E,F) => Boolean): Boolean = sys.error("Can't execute quantified proposition")
+
+  /** Whether the function may be called with these arguments. A method or a class says which arguments it calls a function
+    * with, for `--allow-unsupported`:
+    *
+    * {{{
+    * def foreachIndex(f: Int => Unit): Unit = {
+    *   require(forall((i: Int) => (i >= 0) ==> f.pre(i)))
+    *   ...
+    * }
+    * }}}
+    */
+  @ignore implicit class Function1Specs[A](f: A => Any) { def pre(a: A): Boolean = sys.error("Can't execute the precondition of a function") }
+  @ignore implicit class Function2Specs[A,B](f: (A,B) => Any) { def pre(a: A, b: B): Boolean = sys.error("Can't execute the precondition of a function") }
+  @ignore implicit class Function3Specs[A,B,C](f: (A,B,C) => Any) { def pre(a: A, b: B, c: C): Boolean = sys.error("Can't execute the precondition of a function") }
+  @ignore implicit class Function4Specs[A,B,C,D](f: (A,B,C,D) => Any) { def pre(a: A, b: B, c: C, d: D): Boolean = sys.error("Can't execute the precondition of a function") }
+  @ignore implicit class Function5Specs[A,B,C,D,E](f: (A,B,C,D,E) => Any) { def pre(a: A, b: B, c: C, d: D, e: E): Boolean = sys.error("Can't execute the precondition of a function") }
+  @ignore implicit class Function6Specs[A,B,C,D,E,F](x: (A,B,C,D,E,F) => Any) { def pre(a: A, b: B, c: C, d: D, e: E, f: F): Boolean = sys.error("Can't execute the precondition of a function") }
 
   @ignore def choose[A](predicate: A => Boolean): A = sys.error("Can't execute non-deterministic choose")
   @ignore def choose[A,B](predicate: (A,B) => Boolean): (A,B) = sys.error("Can't execute non-deterministic choose")

@@ -83,6 +83,8 @@ trait MainHelpers extends inox.MainHelpers { self =>
     frontend.optExportXLang -> Description(General, "Write the initial XLang trees to FILE before preprocessing"),
     frontend.optImportXLang -> Description(General, "Read initial XLang trees from FILE in place of Scala sources"),
     frontend.optKeep -> Description(General, "Keep library objects marked by @keepFor(g) for some g in g1,g2,... (implies --batched)"),
+    frontend.optAllowUnsupported -> Description(General, "Verify the classes and objects that Stainless does not support against the contracts of the methods they call, where what is not supported is an unknown value, instead of rejecting them. This is weaker: termination, overflows and exceptions are not checked there (implies --batched)"),
+    frontend.optVacuity -> Description(General, "With --allow-unsupported, also assert false at the end of each method of these classes. If one of these assertions is valid, the contracts that the method uses are contradictory, or it never returns"),
     frontend.optSourceVersion -> Description(General, "The version of Scala that the program is written in, as given to the -source option of the compiler"),
     frontend.optClasspath -> Description(General, "Add the given directories and JARs to the classpath; Stainless reads the definitions the program uses from their TASTy files"),
     utils.Caches.optCacheDir -> Description(General, "Specify the directory in which cache files should be stored"),

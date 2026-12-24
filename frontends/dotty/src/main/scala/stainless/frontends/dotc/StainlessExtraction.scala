@@ -55,6 +55,56 @@ class StainlessExtraction(val inoxCtx: inox.Context) {
     exportedSymsMapping: ExportedSymbolsMapping,
     isFromSource: Boolean,
   )(using ctx: DottyContext): Option[ExtractedUnit] = {
+    extractSupported(tree, file, exportedSymsMapping, isFromSource)(using inoxCtx, ctx)
+  }
+
+  private var hasSupportedPart = false
+
+  /** Extracts each top-level class or object, with its companion, on its own. See `frontend.ContractsOnly`. */
+  def extractParts(exportedSymsMapping: ExportedSymbolsMapping, callback: CallBack)(using ctx: DottyContext): Unit = {
+    val file = ctx.compilationUnit.source.file
+    val path = Option(file.jpath).map(_.toAbsolutePath.toString).getOrElse(file.path)
+    val tree = ctx.compilationUnit.tpdTree
+
+    // Along with how to rebuild the packages around the definitions
+    def definitions(t: tpd.Tree, rebuild: List[tpd.Tree] => tpd.Tree): Seq[(tpd.Tree, List[tpd.Tree] => tpd.Tree)] = t match {
+      case pd: tpd.PackageDef =>
+        val (imports, others) = pd.stats.partition { case _: Import[?] => true case _ => false }
+        others.flatMap(definitions(_, ts => rebuild(List(tpd.cpy.PackageDef(pd)(pd.pid, imports ++ ts)))))
+      case _ => Seq((t, rebuild))
+    }
+    val all = definitions(unwrapEmptyPackage(tree), _.head)
+    def key(t: tpd.Tree): Symbol =
+      if (!t.symbol.exists) NoSymbol
+      else if (t.symbol.isTerm && t.symbol.is(core.Flags.Module)) t.symbol.moduleClass.companionClass.orElse(t.symbol.moduleClass)
+      else if (t.symbol.is(core.Flags.ModuleClass)) t.symbol.companionClass.orElse(t.symbol)
+      else t.symbol
+    val groups = all.map(_._1).filter(key(_).exists).toOrderedSet.toSeq.groupBy(key).toSeq.sortBy(_._2.head.span.start)
+    val contracts = new ContractsExtraction(inoxCtx).extract(tree, groups.map(_._2))
+    for (((sym, trees), functions) <- groups.zip(contracts)) {
+      val rebuild = all.find(_._1 eq trees.head).get._2
+      val lines = trees.filter(_.span.exists).map(t => (t.sourcePos.startLine + 1, t.sourcePos.endLine + 1))
+      val part = frontend.ContractsOnly.Part(new java.io.File(path).getAbsolutePath, sym.name.show.stripSuffix("$"), lines)
+      var extracted = Option.empty[ExtractedUnit]
+      val errors = frontend.ContractsOnly.failures { recording =>
+        extracted = extractSupported(rebuild(trees.toList), file, exportedSymsMapping, isFromSource = true)(using recording, ctx)
+      }(using inoxCtx)
+      val result = extracted match {
+        case Some(unit) if errors.isEmpty =>
+          hasSupportedPart = true
+          Right((unit.classes, unit.functions, unit.typeDefs))
+        case _ => Left(errors.headOption.getOrElse((inox.utils.NoPosition, "it can't be extracted")))
+      }
+      callback.part(part, result, functions)
+    }
+  }
+
+  private def extractSupported(
+    tree: tpd.Tree,
+    file: AbstractFile,
+    exportedSymsMapping: ExportedSymbolsMapping,
+    isFromSource: Boolean,
+  )(using inoxCtx: inox.Context, ctx: DottyContext): Option[ExtractedUnit] = {
     // Remark: the method `extractUnit` is called for each compilation unit (which corresponds more or less to a Scala file)
     // Therefore, the symbolMapping instances needs to be shared accross compilation unit.
     // Since `extractUnit` is called within the same thread, we do not need to synchronize accesses to symbolMapping.
@@ -87,7 +137,7 @@ class StainlessExtraction(val inoxCtx: inox.Context) {
                              id: Identifier,
                              stats: List[tpd.Tree],
                              isFromSource: Boolean
-  )(using DottyContext): Option[ExtractedUnit] = {
+  )(using inoxCtx: inox.Context, ctx: DottyContext): Option[ExtractedUnit] = {
     // If the user annotates a function with @main, the compiler will generate a top-level class
     // with the same name as the function.
     // This generated class defines def main(args: Array[String]): Unit
@@ -148,6 +198,9 @@ class StainlessExtraction(val inoxCtx: inox.Context) {
     */
   def extractTastyUnits(exportedSymsMapping: ExportedSymbolsMapping, inoxCtx: inox.Context)(using DottyContext): Seq[ExtractedUnit] = {
     given DebugSection = DebugSectionFrontend
+
+    // The dependencies are only extracted for the files that Stainless supports
+    if (inoxCtx.options.findOptionOrDefault(frontend.optAllowUnsupported) && !hasSupportedPart) return Seq.empty
 
     def extractTastyUnit(file: AbstractFile, tree: tpd.Tree): Option[ExtractedUnit] = {
       val res = extractUnit(tree, file, exportedSymsMapping, isFromSource = false)
