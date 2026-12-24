@@ -14,12 +14,12 @@ object StaticChecks {
   @library @ignore
   implicit class WhileDecorations(val u: Unit) {
     def invariant(@ghost x: => Boolean): Unit = {
-      require(x)
+      require(x, "")
       u
     }
 
     def noReturnInvariant(@ghost x: => Boolean): Unit = {
-      require(x)
+      require(x, "")
       u
     }
 
@@ -38,6 +38,13 @@ object StaticChecks {
 
   @library
   def assert(@ghost pred: => Boolean, msg: => String): Unit = ()
+
+  /* The calls in projects that are compiled against a version of these methods that is inline, which leaves nothing in the
+   * class files: the references of their TASTy files have the signatures of its methods. */
+  @ignore private[StaticChecks] def require(pred: Boolean): Unit = ()
+  @ignore private[StaticChecks] def assert(pred: Boolean): Unit = ()
+  @ignore private[StaticChecks] def ensuring[A](x: A)(cond: A => Boolean): A = x
+  @ignore private[StaticChecks] def invariant(u: Unit)(pred: Boolean): Unit = u
 
 }
 

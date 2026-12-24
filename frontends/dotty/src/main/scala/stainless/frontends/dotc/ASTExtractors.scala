@@ -1205,6 +1205,8 @@ trait ASTExtractors {
               Apply(while2invariant, List(rest)),
               invariantSym),
             List(invariant)) if invariantSym.toString == "invariant" => Some((invariant, rest))
+          // In a dependency compiled against inline contracts, see `StaticChecks`
+          case Apply(Apply(ExSymbol("stainless", "lang", "StaticChecks$", "invariant"), List(rest)), List(invariant)) => Some((invariant, rest))
           case _ => None
         }
       }
@@ -1367,6 +1369,10 @@ trait ASTExtractors {
           ExSymbol("stainless", "lang", "StaticChecks$", "Ensuring", "ensuring"),
           _, contract +: _
         ) => Some((rec, contract, true))
+
+        // In a dependency compiled against inline contracts, see `StaticChecks`
+        case Apply(Apply(TypeApply(ExSymbol("stainless", "lang", "StaticChecks$", "ensuring"), _), Seq(rec)), Seq(contract)) =>
+          Some((rec, contract, true))
 
         case _ => None
       }
