@@ -83,6 +83,7 @@ trait MainHelpers extends inox.MainHelpers { self =>
     frontend.optExportXLang -> Description(General, "Write the initial XLang trees to FILE before preprocessing"),
     frontend.optImportXLang -> Description(General, "Read initial XLang trees from FILE in place of Scala sources"),
     frontend.optKeep -> Description(General, "Keep library objects marked by @keepFor(g) for some g in g1,g2,... (implies --batched)"),
+    frontend.optSourceVersion -> Description(General, "The version of Scala that the program is written in, as given to the -source option of the compiler"),
     frontend.optClasspath -> Description(General, "Add the given directories and JARs to the classpath; Stainless reads the definitions the program uses from their TASTy files"),
     utils.Caches.optCacheDir -> Description(General, "Specify the directory in which cache files should be stored"),
     utils.Caches.optBinaryCache -> Description(General, "Set Binary mode for the cache instead of Hash mode, i.e., the cache will contain the entire VC and program in serialized format. This is less space efficient."),
