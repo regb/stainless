@@ -59,6 +59,7 @@ class StainlessExtraction(val inoxCtx: inox.Context) {
   }
 
   private var hasSupportedPart = false
+  private var hasShownModels = false
 
   /** Extracts each top-level class or object, with its companion, on its own. See `frontend.ContractsOnly`. */
   def extractParts(exportedSymsMapping: ExportedSymbolsMapping, callback: CallBack)(using ctx: DottyContext): Unit = {
@@ -80,8 +81,13 @@ class StainlessExtraction(val inoxCtx: inox.Context) {
       else if (t.symbol.is(core.Flags.ModuleClass)) t.symbol.companionClass.orElse(t.symbol)
       else t.symbol
     val groups = all.map(_._1).filter(key(_).exists).toOrderedSet.toSeq.groupBy(key).toSeq.sortBy(_._2.head.span.start)
-    val contracts = new ContractsExtraction(inoxCtx).extract(tree, groups.map(_._2))
-    for (((sym, trees), functions) <- groups.zip(contracts)) {
+    val extraction = new ContractsExtraction(inoxCtx)
+    val contracts = extraction.extract(tree, groups.map(_._2))
+    if (!hasShownModels) {
+      hasShownModels = true
+      for ((cls, methods) <- extraction.modelled) inoxCtx.reporter.info(s"Trusted contracts of $cls: ${methods.distinct.mkString(", ")}")
+    }
+    for (((sym, trees), functions) <- groups.zip(contracts) if !ContractsExtraction.isModel(sym)) {
       val rebuild = all.find(_._1 eq trees.head).get._2
       val lines = trees.filter(_.span.exists).map(t => (t.sourcePos.startLine + 1, t.sourcePos.endLine + 1))
       val part = frontend.ContractsOnly.Part(new java.io.File(path).getAbsolutePath, sym.name.show.stripSuffix("$"), lines)
