@@ -286,7 +286,7 @@ class MemberClasses(override val s: Trees)(override val t: s.type)
 
       /** The class type `ct`, with the type arguments of its enclosing classes, given by the outer instance `path`
         * if any, or otherwise by the classes enclosing `cls` (or by their type parameters, as within these classes). */
-      private def liftType(ct: ClassType, path: Option[Expr]): ClassType = {
+      protected def liftType(ct: ClassType, path: Option[Expr]): ClassType = {
         val subst = path.map(outerTypeSubst(_, ct.id)).getOrElse(contextSubst)
         val outerTps = outerTypeParams(ct.id).map(tpd => subst.getOrElse(tpd.tp, tpd.tp))
         ClassType(ct.id, (outerTps ++ ct.tps).map(transform)).copiedFrom(ct)
@@ -443,7 +443,16 @@ class MemberClasses(override val s: Trees)(override val t: s.type)
       tcd.copy(fields = tcd.fields.map(vd => vd.copy(tpe = freshenRefinements(vd.tpe)).copiedFrom(vd))).copiedFrom(tcd)
     }
 
-    val typeDefs = symbols.typeDefs.values.map(td => new Transformer(ownerClass(td.flags)).transform(td))
+    // A type member has no `this` once lowered: a path `p.T` does not instantiate `this` in its definition. A
+    // member class `this.C` in it is the lifted class, without the test of its outer instance: a weaker bound.
+    class TypeDefTransformer(cls: Option[Identifier]) extends Transformer(cls) {
+      override def transform(tpe: Type): Type = tpe match {
+        case PathType(path, ct) if mentionsThis(path) => liftType(ct, Some(path))
+        case _ => super.transform(tpe)
+      }
+    }
+
+    val typeDefs = symbols.typeDefs.values.map(td => new TypeDefTransformer(ownerClass(td.flags)).transform(td))
 
     val newSymbols = NoSymbols
       .withFunctions(functions.toSeq)
