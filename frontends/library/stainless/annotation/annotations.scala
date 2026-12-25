@@ -63,7 +63,15 @@ object contracts {
     * There, a `@pure` method always returns the same value for the same arguments, whatever runs in between.
     *
     * In the companion object of the trait, `apply` has the contract of a constructor, and the other methods have those of
-    * the static methods. */
+    * the static methods. A method whose first parameter is the object, of the type that the trait extends, has the contract
+    * of a method of the object, for the classes whose methods can't be overridden. With no other parameter, it may also be
+    * about reading a field, and `name_=` about assigning it:
+    *
+    * {{{
+    * object ComponentModel {
+    *   def getHeight(self: java.awt.Component): Int = { AbstractMethodBody[Int]() }.ensuring(_ >= 0)
+    * }
+    * }}} */
   @ignore
   class model extends StaticAnnotation
 }
