@@ -1,0 +1,12 @@
+// A call through the upper bound of an abstract type member
+object TypeMemberReceiver {
+  abstract class Window {
+    def width: Int
+  }
+
+  trait Provider {
+    type W <: Window
+    def window: W
+    def columns: Int = window.width
+  }
+}
