@@ -79,12 +79,17 @@ trait Trees extends throwing.Trees { self =>
 
   private class InstantiateThis(override val s: self.type,
                                       override val t: self.type,
-                                      thisType: ClassType) extends oo.ConcreteTreeTransformer(s, t) {
+                                      thisType: ClassType)(using syms: Symbols) extends oo.ConcreteTreeTransformer(s, t) {
 
-    def this(thisType: ClassType) = this(self, self, thisType)
+    def this(thisType: ClassType)(using Symbols) = this(self, self, thisType)
+
+    // `this` in a type selection names the class being checked only when it is that class or one of its ancestors:
+    // in a member class, `P.this.T` names a type member of the enclosing class `P`
+    private val selfIds: OrderedSet[Identifier] =
+      syms.lookupClass(thisType.id).toSeq.flatMap(cd => cd.id +: cd.ancestors.map(_.id)).toOrderedSet
 
     override def transform(tpe: Type): Type = tpe match {
-      case TypeSelect(Some(This(_)), sel) =>
+      case TypeSelect(Some(This(ct)), sel) if selfIds(ct.id) =>
         super.transform(TypeSelect(Some(This(thisType)), sel))
 
       case _ => super.transform(tpe)
