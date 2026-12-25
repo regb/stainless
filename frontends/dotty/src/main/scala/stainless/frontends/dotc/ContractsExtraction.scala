@@ -76,8 +76,70 @@ class ContractsExtraction(inoxCtx: inox.Context)(using override val dottyCtx: Do
 
   private val sourceTrees = LinkedHashMap.empty[Symbol, tpd.Tree]
 
-  private def definitionOf(sym: Symbol): Option[tpd.Tree] = if (isScala(sym)) None else sourceTrees.get(sym).orElse(
+  private def definitionOf(sym: Symbol): Option[tpd.Tree] = if (models.contains(sym)) models.get(sym) else if (isScala(sym)) None else sourceTrees.get(sym).orElse(
     try treeOf(sym) catch { case _: AssertionError | _: ClassCastException => None })
+
+  /* ==== Models of libraries ==== */
+
+  /** The traits of the program that are annotated with `@model`, by the class of a library that each one is about. */
+  private lazy val modelTraits: LinkedHashMap[Symbol, Symbol] = {
+    val res = LinkedHashMap.empty[Symbol, Symbol]
+    topLevelClasses.filter(td => ContractsExtraction.isModel(td.symbol) && !td.symbol.is(ModuleClass)).foreach { td =>
+      val target = td.symbol.info.parents.map(_.typeSymbol).find(_ != defn.ObjectClass).getOrElse(modelError(td, "it has to extend the class that it is about"))
+      if (!td.symbol.is(Trait)) modelError(td, "it has to be a trait")
+      if (res.contains(target)) modelError(td, s"${target.name.show} has another model")
+      res(target) = td.symbol
+    }
+    res
+  }
+
+  private def topLevelClasses: List[tpd.TypeDef] = {
+    def in(t: tpd.Tree): List[tpd.TypeDef] = t match {
+      case pd: tpd.PackageDef => pd.stats.flatMap(in)
+      case td: tpd.TypeDef if td.isClassDef => List(td)
+      case _ => Nil
+    }
+    dottyCtx.run.nn.units.flatMap(u => in(u.tpdTree))
+  }
+
+  private def modelError(t: tpd.Tree, why: String): Nothing =
+    inoxCtx.reporter.fatalError(dottyPosToInoxPos(t.sourcePos), s"This @model is not valid: $why")
+
+  /** The contracts of the methods and constructors of libraries, by method. */
+  private lazy val models: LinkedHashMap[Symbol, tpd.DefDef] = {
+    val res = LinkedHashMap.empty[Symbol, tpd.DefDef]
+    val defs = topLevelClasses
+    def methods(cls: Symbol) = defs.filter(_.symbol == cls).flatMap(_.rhs.asInstanceOf[tpd.Template].body).collect {
+      case dd: tpd.DefDef if !dd.symbol.isConstructor && !dd.symbol.is(Synthetic) => dd
+    }
+    def sameTypes(a: Symbol, b: Symbol) = {
+      val (as, bs) = (a.info.paramInfoss.flatten, b.info.paramInfoss.flatten)
+      as.size == bs.size && as.zip(bs).forall(_ =:= _)
+    }
+    for ((target, model) <- modelTraits) {
+      methods(model).foreach { dd =>
+        if (!isPlaceholder(dd)) modelError(dd, "the body of its methods has to be AbstractMethodBody")
+        dd.symbol.allOverriddenSymbols.toList.headOption match {
+          case Some(m) if m.owner == target => res(m) = dd
+          case Some(m) => modelError(dd, s"${m.name.show} is a method of ${m.owner.name.show}, whose model has to have its contract")
+          case None => modelError(dd, s"${target.name.show} has no such method")
+        }
+      }
+      if (model.companionModule.exists) methods(model.companionModule.moduleClass).foreach { dd =>
+        if (!isPlaceholder(dd)) modelError(dd, "the body of its methods has to be AbstractMethodBody")
+        val isInit = dd.symbol.name == nme.apply
+        val candidates = if (isInit) target.info.decl(nme.CONSTRUCTOR).alternatives.map(_.symbol) else target.companionModule.info.member(dd.symbol.name).alternatives.map(_.symbol)
+        candidates.filter(m => sameTypes(m, dd.symbol) && dd.symbol.info.finalResultType =:= (if (isInit) target.typeRef else m.info.finalResultType)) match {
+          case List(m) => res(m) = dd
+          case _ => modelError(dd, s"${target.name.show} has no such ${if (isInit) "constructor" else "static method"}")
+        }
+      }
+    }
+    res
+  }
+
+  /** What `sym` returns: the instance for a constructor. */
+  private def resultOf(sym: Symbol): Type = if (sym.isConstructor) sym.owner.typeRef else sym.info.finalResultType
 
   /* ==== Types ==== */
 
@@ -148,6 +210,8 @@ class ContractsExtraction(inoxCtx: inox.Context)(using override val dottyCtx: Do
     var assignedFields = Set.empty[Symbol]
     /** The classes that enclose the code. */
     var classes = List.empty[Symbol]
+    /** The time that the results of the `@stable` methods depend on, for a `@changesStable` method. */
+    var epoch = Option.empty[xt.ValDef]
   }
 
   /** A condition about the variable `sym` that depends on other variables, and thus not only on the value that is assigned.
@@ -173,7 +237,9 @@ class ContractsExtraction(inoxCtx: inox.Context)(using override val dottyCtx: Do
     /** In specifications, the state that the variables of the other objects are read in. None where they can't be. */
     version: Option[xt.Expr] = None,
     /** The relations of the local variables with others. */
-    relations: List[Relation] = Nil
+    relations: List[Relation] = Nil,
+    /** Whether the code is that of a `@changesStable` method. */
+    changesStable: Boolean = false
   ) {
     def isSpec: Boolean = proc.isEmpty
   }
@@ -216,7 +282,7 @@ class ContractsExtraction(inoxCtx: inox.Context)(using override val dottyCtx: Do
     else let("cond", xt.BooleanType(), cond)(c => xt.IfExpr(c, thenn, elze).setPos(pos))
 
   private def both(l: xt.Expr, r: xt.Expr)(using pos: SourcePosition): xt.Expr =
-    if (hasAssignment(r)) xt.IfExpr(l, r, xt.BooleanLiteral(false).setPos(pos)).setPos(pos) else xt.And(l, r).setPos(pos)
+    if (hasAssignment(l) || hasAssignment(r)) ifThenElse(l, r, xt.BooleanLiteral(false).setPos(pos)) else xt.And(l, r).setPos(pos)
 
   private def and(es: Seq[xt.Expr])(using pos: SourcePosition): xt.Expr = es match {
     case Seq() => xt.BooleanLiteral(true).setPos(pos)
@@ -314,8 +380,10 @@ class ContractsExtraction(inoxCtx: inox.Context)(using override val dottyCtx: Do
 
   /* ==== Contracts ==== */
 
+  private def isModelled(sym: Symbol): Boolean = models.contains(sym)
+
   private def annotationsOf(sym: Symbol, name: String): List[tpd.Tree] =
-    sym.annotations.filter(a => Seq("stainless.annotation.", "stainless.annotation.contracts.").exists(p => a.symbol.showFullName == p + name)).flatMap(a => a.arguments.headOption.orElse(Some(tpd.EmptyTree)))
+    (sym.annotations ++ (if (isModelled(sym)) models(sym).symbol.annotations else Nil)).filter(a => Seq("stainless.annotation.", "stainless.annotation.contracts.").exists(p => a.symbol.showFullName == p + name)).flatMap(a => a.arguments.headOption.orElse(Some(tpd.EmptyTree)))
 
   /** What the `require`s of a class or of a block say about their variables and fields, by the one that each conjunct is
     * about. Those of a class are its invariant. */
@@ -496,7 +564,7 @@ class ContractsExtraction(inoxCtx: inox.Context)(using override val dottyCtx: Do
   }
 
   /** The postconditions of `sym` and of the methods that it overrides. */
-  private def ensures(sym: Symbol, args0: Seq[xt.Expr], res0: xt.Expr, ctx: Env): Seq[Option[xt.Expr]] = {
+  private def ensures(sym: Symbol, args0: Seq[xt.Expr], res0: xt.Expr, ctx: Env, inherited: Boolean = true): Seq[Option[xt.Expr]] = {
     if (Set("scala.util.Random", "java.util.Random")(nameOf(sym.owner))) {
       given SourcePosition = sym.sourcePos
       def lit(n: Double) = numeric(xt.Float64Literal(n), xt.FPType(11, 53), res0.asInstanceOf[xt.Variable].tpe)
@@ -507,8 +575,8 @@ class ContractsExtraction(inoxCtx: inox.Context)(using override val dottyCtx: Do
       }
     }
     val args = args0 zip formals(sym).map(repOf)
-    val res = (res0, repOf(sym.info.finalResultType))
-    (sym +: sym.allOverriddenSymbols.toList).flatMap { s =>
+    val res = (res0, repOf(resultOf(sym)))
+    (sym +: (if (inherited) sym.allOverriddenSymbols.toList else Nil)).flatMap { s =>
       fieldSpecs(s).map(specify(_)(using bind(ctx, Seq(s), Seq(res)))) ++ (definitionOf(s) match {
         case Some(dd: tpd.DefDef) if !dd.rhs.isEmpty && paramSymbols(dd).size == args.size =>
           bodySpecs(dd.rhs)._2.flatMap {
@@ -548,7 +616,7 @@ class ContractsExtraction(inoxCtx: inox.Context)(using override val dottyCtx: Do
   }
 
   private def body(sym: Symbol): Option[(List[Symbol], tpd.Tree)] =
-    if (isScala(sym) || isVariable(sym) || sym.isConstructor || annotationsOf(sym, "extern").nonEmpty) None
+    if (isScala(sym) || isModelled(sym) || isVariable(sym) || sym.isConstructor || annotationsOf(sym, "extern").nonEmpty) None
     else definitionOf(sym) match {
       case Some(dd: tpd.DefDef) if !dd.rhs.isEmpty => Some((paramSymbols(dd), bodySpecs(dd.rhs)._3))
       case Some(vd: tpd.ValDef) if !vd.rhs.isEmpty => Some((Nil, vd.rhs))
@@ -556,7 +624,11 @@ class ContractsExtraction(inoxCtx: inox.Context)(using override val dottyCtx: Do
     }
 
   /** Whether the result of the pure method `sym` may differ later, for instance in the next frame of a game. */
-  private def hasEpoch(sym: Symbol): Boolean = !isStable(sym) && !isTimeless(sym)
+  private def hasEpoch(sym: Symbol): Boolean = !isStable(sym) && !isTimeless(sym) && !isConstant(sym)
+
+  /** The model of a library says `@pure` for what never changes, and `@stable` for the rest. */
+  private def isConstant(sym: Symbol): Boolean =
+    (sym +: sym.allOverriddenSymbols.toList).exists(s => isModelled(s) && annotationsOf(s, "pure").nonEmpty)
 
   private def anyEpoch(sym: Symbol): Option[xt.Expr] = Option.when(hasEpoch(sym))(xt.ValDef.fresh("epoch", Obj).toVariable)
 
@@ -573,19 +645,55 @@ class ContractsExtraction(inoxCtx: inox.Context)(using override val dottyCtx: Do
     nameOf(sym) == "java.nio.ByteOrder.nativeOrder" ||
     !isVariable(sym) && !sym.is(Method) || sym.is(StableRealizable) && !isVariable(sym) || sym.is(ParamAccessor) && !sym.is(Mutable) || sym.is(CaseAccessor) && !sym.is(Mutable)
 
-  private def isPure(sym: Symbol): Boolean = isStable(sym) || !isVariable(sym) && isAnnotated(sym, "pure") || isTransparent(sym)
+  private def isPure(sym: Symbol): Boolean = isStable(sym) || !isVariable(sym) && (isAnnotated(sym, "pure") || isAnnotated(sym, "stable")) || isTransparent(sym)
 
   private def classesIn(tpe: Type): List[Symbol] = tpe.widenExpr.widen.dealias match {
     case t: TypeRef if !t.symbol.isClass => classesIn(t.info.hiBound)
     case t => t.classSymbols
   }
 
+  /** The members of the classes of the program that implement the `@pure` or `@stable` method that has this symbol, and tell
+    * more than it does about its result: a contract, or an immutable value. */
+  private lazy val implementations: Map[Symbol, List[Symbol]] = {
+    val res = LinkedHashMap.empty[Symbol, List[Symbol]]
+    def in(td: tpd.TypeDef): Unit = td.rhs match {
+      case impl: tpd.Template => impl.body.foreach {
+        case inner: tpd.TypeDef => in(inner)
+        case d: (tpd.ValDef | tpd.DefDef) if !d.symbol.is(Synthetic) && !isVariable(d.symbol) && !td.symbol.is(ModuleClass) && !ContractsExtraction.isModel(td.symbol) =>
+          val sym = d.symbol
+          val overridden = sym.allOverriddenSymbols.toList.filter(s => !isScala(s) && isPure(s) && hasEpoch(s)).lastOption
+          val hasContract = d match { case dd: tpd.DefDef => bodySpecs(dd.rhs)._2.nonEmpty case _ => fieldSpecs(sym).nonEmpty }
+          overridden.filter(s => (!hasEpoch(sym) || hasContract) && !isPlaceholder(sym) && formals(s).map(repOf) == formals(sym).map(repOf) && repOf(resultOf(s)) == repOf(resultOf(sym)))
+            .foreach(s => res(s) = res.getOrElse(s, Nil) :+ sym)
+        case _ =>
+      }
+      case _ =>
+    }
+    topLevelClasses.foreach(in)
+    res.toSeq.toOrderedMap
+  }
+  private lazy val implementing: Set[Symbol] = implementations.values.flatten.map(_.owner).toSet
+
+  /** What the members of the classes of the program that implement `sym` tell about its result `res` for `self`, if it is an
+    * instance of these classes. */
+  private def implementationFacts(sym: Symbol, self: xt.Expr, args: Seq[xt.Expr], res: xt.Expr, ctx: Env)(using pos: SourcePosition): Seq[xt.Expr] =
+    implementations.getOrElse(sym, Nil).flatMap { m =>
+      val inside = ctx.copy(thiss = List(m.owner -> self))
+      val value = if (hasEpoch(m)) Nil else Seq(same(res, applyPure(m, self, args, repOf(resultOf(m)))(using inside)))
+      val pre = requires(m, args, inside)
+      val post = value ++ ensures(m, args, res, inside, inherited = false).flatten
+      if (post.isEmpty || pre.contains(None)) Nil
+      else Seq(xt.Implies(and(isInstance(m.owner, self) +: pre.flatten), and(post)).setPos(pos))
+    }
+
+  private def hasReceiver(sym: Symbol): Boolean = sym.owner.isClass && !sym.isConstructor
+
   /** The function for the pure method or the immutable field `sym`, or the first one that it overrides. */
   private def pureFunction(sym0: Symbol)(using pos: SourcePosition): (xt.FunDef, Symbol) = {
     val sym = if (isTransparent(sym0)) sym0 else sym0.allOverriddenSymbols.toList.filter(s => isPure(s) && hasEpoch(s) == hasEpoch(sym0)).lastOption.getOrElse(sym0)
-    val hasThis = sym.owner.isClass
+    val hasThis = hasReceiver(sym)
     val withEpoch = hasEpoch(sym)
-    val result = sym.info.finalResultType
+    val result = resultOf(sym)
     val extra = (if (hasThis) Seq(Obj) else Seq.empty) ++ (if (withEpoch) Seq(Obj) else Seq.empty)
     val fd = function(sym, nameOf(sym), extra ++ formals(sym).map(repOf), repOf(result)) { (xs, res) =>
       val args = xs.drop(extra.size)
@@ -608,7 +716,7 @@ class ContractsExtraction(inoxCtx: inox.Context)(using override val dottyCtx: Do
         if (pre.contains(None) || post.isEmpty) Nil // what the method requires is unknown
         else if (pre.isEmpty) post
         else Seq(xt.Implies(and(pre.flatten), and(post)).setPos(pos))
-      contract ++ definition ++ outer ++ inv ++ initialFacts(sym, res, ctx)
+      contract ++ definition ++ outer ++ inv ++ initialFacts(sym, res, ctx) ++ (if (hasThis) implementationFacts(sym, xs.head, args, res, ctx) else Nil)
     }
     (fd, sym)
   }
@@ -623,8 +731,8 @@ class ContractsExtraction(inoxCtx: inox.Context)(using override val dottyCtx: Do
     val (fd, target) = pureFunction(sym)
     val time = if (hasEpoch(target)) Seq(env.epoch.getOrElse(throw new Unspecifiable)) else Nil
     val values = (args zip (formals(sym) zip formals(target))).map { case (e, (from, to)) => convert(e, repOf(from), repOf(to)) }
-    if (target == sym || env.isSpec || !target.owner.isClass)
-      convert(apply(fd, (if (target.owner.isClass) Seq(receiver) else Nil) ++ time ++ values), fd.returnType, rep)
+    if (target == sym || env.isSpec || !hasReceiver(target))
+      convert(apply(fd, (if (hasReceiver(target)) Seq(receiver) else Nil) ++ time ++ values), fd.returnType, rep)
     else {
       // `sym` may have additional contracts
       val own = repOf(sym.info.finalResultType)
@@ -755,7 +863,8 @@ class ContractsExtraction(inoxCtx: inox.Context)(using override val dottyCtx: Do
         if (nameOf(sym) == "scala.None") Seq(xt.Not(isDefined(res)).setPos(pos)) else Seq.empty)), Seq.empty)
   }
 
-  private def thisValue(cls: Symbol)(using env: Env, pos: SourcePosition): xt.Expr = {
+  private def thisValue(cls0: Symbol)(using env: Env, pos: SourcePosition): xt.Expr = {
+    val cls = modelTraits.collectFirst { case (target, `cls0`) => target }.getOrElse(cls0)
     if (cls.is(ModuleClass) && cls.isStatic) return moduleValue(cls)
     def find(known: List[(Symbol, xt.Expr)]): Option[xt.Expr] = known match {
       case Nil => None
@@ -806,8 +915,26 @@ class ContractsExtraction(inoxCtx: inox.Context)(using override val dottyCtx: Do
     // Those of a local variable may refer to the values in scope
     (sym +: sym.allOverriddenSymbols.toList).flatMap(s => fieldSpecs(s).filter(c => (variablesIn(c) - s).isEmpty).map { c =>
       specify(c)(using env.copy(proc = None, vals = env.vals + (s -> convert(value, repOf(sym.info.finalResultType), repOf(s.info.finalResultType))(using c.sourcePos)), thiss = thiss, epoch = None))
-    })
+    } ++ inheritedContract(s, convert(value, repOf(sym.info.finalResultType), repOf(s.info.finalResultType))(using sym.sourcePos), thiss))
   }
+
+  /** What the contract of the method `method`, which a field implements, says about the value of the field, at any time. */
+  private def inheritedContract(method: Symbol, value: xt.Expr, thiss: List[(Symbol, xt.Expr)])(using env: Env): Seq[Option[xt.Expr]] =
+    if (!method.is(Method) || method.is(Accessor)) Nil
+    else definitionOf(method) match {
+      case Some(dd: tpd.DefDef) if !dd.rhs.isEmpty && paramSymbols(dd).isEmpty =>
+        given SourcePosition = dd.sourcePos
+        val posts = bodySpecs(dd.rhs)._2
+        if (posts.isEmpty) Nil
+        else {
+          val epoch = if (env.isSpec) None else Some(unknown(Obj, "epoch"))
+          posts.flatMap {
+            case Function(List(r), body) => conjuncts(body).map(specify(_)(using env.copy(proc = None, vals = env.vals + (r.symbol -> value), thiss = thiss, epoch = epoch)))
+            case _ => Nil
+          }
+        }
+      case _ => Nil
+    }
 
   /** The variables that a specification depends on: local ones, and those of `this`. */
   private def variablesIn(t: tpd.Tree): Set[Symbol] = {
@@ -925,7 +1052,11 @@ class ContractsExtraction(inoxCtx: inox.Context)(using override val dottyCtx: Do
     env.proc.toSeq.map(p => xt.Assignment(p.contents.toVariable, unknown(Obj, "contents")).setPos(pos)) ++ newElements()
 
   private def newElements()(using env: Env, pos: SourcePosition): Seq[xt.Expr] =
-    env.proc.toSeq.map(p => xt.Assignment(p.elements.toVariable, unknown(Obj, "elements")).setPos(pos))
+    env.proc.toSeq.map(p => xt.Assignment(p.elements.toVariable, unknown(Obj, "elements")).setPos(pos)) ++ newEpoch()
+
+  /** The results of the `@stable` methods may have changed. */
+  private def newEpoch()(using env: Env, pos: SourcePosition): Seq[xt.Expr] =
+    env.proc.toSeq.flatMap(_.epoch).map(e => xt.Assignment(e.toVariable, unknown(Obj, "epoch")).setPos(pos))
 
   /** The element `i` of `xs`, now. */
   private def elementAt(xs: xt.Expr, i: xt.Expr, isArray: Boolean, rep: xt.Type)(using env: Env, pos: SourcePosition): xt.Expr =
@@ -1002,7 +1133,9 @@ class ContractsExtraction(inoxCtx: inox.Context)(using override val dottyCtx: Do
       case Trees.TypeApply(f, _) => receiver(f)
       case _ => NoType
     }
-    isAnnotated(sym, "immediate") || sym.exists && nameOf(sym.owner) == "stainless.lang.StaticChecks" || isScala(sym) && !iterator.exists(receiver(call).derivesFrom(_))
+    isAnnotated(sym, "immediate") || sym.exists && nameOf(sym.owner) == "stainless.lang.StaticChecks" || isScala(sym) && !iterator.exists(receiver(call).derivesFrom(_)) &&
+      // A function that is not known may keep those that it takes
+      !(sym.name == nme.apply && defn.isFunctionType(receiver(call)))
   }
 
   private def isScala(sym: Symbol): Boolean = {
@@ -1017,7 +1150,8 @@ class ContractsExtraction(inoxCtx: inox.Context)(using override val dottyCtx: Do
   private def region(isLoop: Boolean)(code: Env ?=> xt.Expr)(using env: Env, pos: SourcePosition): xt.Expr = {
     if (env.isSpec) throw new Unspecifiable
     val before = if (isLoop) Seq.empty else havoc() ++ assumeRelations(withLocals = false)
-    val inner = if (isLoop) env else env.copy(epoch = Some(unknown(Obj, "epoch")))
+    // `havoc` changes that of a `@changesStable` method
+    val inner = if (isLoop || env.proc.exists(_.epoch.isDefined)) env else env.copy(epoch = Some(unknown(Obj, "epoch")))
     val runs = unknown(xt.BooleanType(), "runs")
     runs match { case v: xt.Variable => env.proc.foreach(_.regions += v) case _ => }
     xt.IfExpr(runs, seq((before :+ code(using inner)) ++ checkRelations(withLocals = isLoop), end(xt.UnitType())), xt.UnitLiteral().setPos(pos)).setPos(pos)
@@ -1308,7 +1442,7 @@ class ContractsExtraction(inoxCtx: inox.Context)(using override val dottyCtx: Do
     val impl = td.rhs.asInstanceOf[tpd.Template]
     impl.body.foreach { case d: tpd.MemberDef => sourceTrees(d.symbol) = d; case _ => }
     val self = td.symbol -> unknown(Obj, "this")
-    def inside(using e: Env): Env = e.copy(thiss = self :: e.thiss)
+    def inside(using e: Env): Env = e.copy(thiss = self :: e.thiss, changesStable = false)
     val init = region(isLoop = false)(constructor(impl)(using inside))
     val methods = impl.body.collect { case dd: tpd.DefDef if !dd.rhs.isEmpty => region(isLoop = false)(method(dd)(using inside)) }
     val classes = impl.body.collect {
@@ -1330,7 +1464,7 @@ class ContractsExtraction(inoxCtx: inox.Context)(using override val dottyCtx: Do
 
   /** Whether the body of `sym` is `AbstractMethodBody()`, possibly with a contract: `sym` is then abstract. */
   private def isPlaceholder(sym: Symbol): Boolean = definitionOf(sym) match {
-    case Some(dd: tpd.DefDef) if !dd.rhs.isEmpty => isPlaceholder(dd)
+    case Some(dd: tpd.DefDef) if !dd.rhs.isEmpty => !isModelled(sym) && isPlaceholder(dd)
     case _ => false
   }
   private def isPlaceholder(dd: tpd.DefDef): Boolean = {
@@ -1362,9 +1496,13 @@ class ContractsExtraction(inoxCtx: inox.Context)(using override val dottyCtx: Do
     // The fields that implement a `@pure` method must be constant, and satisfy its contract
     val fields = impl.body.collect { case vd: tpd.ValDef if vd.symbol.allOverriddenSymbols.nonEmpty =>
       val sym = vd.symbol
-      val value = if (sym.is(ParamAccessor) && !isVariable(sym)) checkInvariant(sym, applyPure(sym, thisValue(sym.owner), Nil, repOf(sym.info)))(using env, vd.sourcePos)
-        else xt.UnitLiteral().setPos(pos)
-      checkAll(if (isVariable(sym) && isAnnotated(sym, "pure")) Seq(None) else Nil, s"@pure of ${sym.name.show}", value)(using vd.sourcePos)
+      // The argument, of which the preconditions of the constructor are known, but not that the field has its contract
+      val value = params.find((p, _) => sym.is(ParamAccessor) && p.name == sym.name) match {
+        case Some((_, arg)) => assume(classRequires(sym.owner, params.map(_._2)).flatten, checkInvariant(sym, arg)(using env, vd.sourcePos))
+        case None => xt.UnitLiteral().setPos(pos)
+      }
+      val name = if (isAnnotated(sym, "pure")) "pure" else "stable"
+      checkAll(if (isVariable(sym) && isAnnotated(sym, name)) Seq(None) else Nil, s"@$name of ${sym.name.show}", value)(using vd.sourcePos)
     }
     // The variables have their default values until they are initialized
     val cls = impl.constr.symbol.owner
@@ -1395,6 +1533,10 @@ class ContractsExtraction(inoxCtx: inox.Context)(using override val dottyCtx: Do
       checkRelations(withLocals = false), xt.UnitLiteral().setPos(pos))
   }
 
+  /** Conditions that do not hold. */
+  private def failed(what: Seq[String], body: xt.Expr)(using pos: SourcePosition): xt.Expr =
+    what.foldRight(body)((w, b) => check(xt.BooleanLiteral(false).setPos(pos), w, b))
+
   /** The body of a method, for any arguments that satisfy its precondition. */
   private def method(dd: tpd.DefDef)(using env: Env): xt.Expr = {
     given pos: SourcePosition = dd.sourcePos
@@ -1402,7 +1544,8 @@ class ContractsExtraction(inoxCtx: inox.Context)(using override val dottyCtx: Do
     val sym = dd.symbol
     val params = dd.termParamss.flatten.map(p => p.symbol -> unknown(repOf(p.symbol.info), p.name.show))
     val args = params.map(_._2)
-    val inner = env.copy(vals = env.vals ++ params)
+    val changes = if (sym.owner.isClass) isAnnotated(sym, "changesStable") else env.changesStable
+    val inner = env.copy(vals = env.vals ++ params, changesStable = changes)
     // The annotations of a local method may refer to the values in scope
     val ctx = env.copy(proc = None, state = stateOf(th => !sym.owner.isClass || th == sym.owner),
       version = env.proc.map(_.version.toVariable))
@@ -1416,7 +1559,13 @@ class ContractsExtraction(inoxCtx: inox.Context)(using override val dottyCtx: Do
     val run = given_Env(inner.copy(onReturn = Some(finish)))
     val pure =
       if (sym.owner.isClass && isAnnotated(sym, "pure") && !hasPureBody(sym, anyEpoch(sym))) Seq(None) else Nil
-    val body = checkAll(pure, s"@pure of ${sym.name.show}", finish(branch(rhs, resRep)(using run), sym.info.finalResultType))
+    val unstable = if (sym.owner.isClass && !isAnnotated(sym, "pure") && isAnnotated(sym, "stable") && !hasPureBody(sym, anyEpoch(sym))) instability(sym, Set.empty) else None
+    // Those that call the methods of the program that it overrides do not expect it
+    val unexpected = if (!changes || !sym.owner.isClass) None
+      else sym.allOverriddenSymbols.toList.find(s => definitionOf(s).isDefined && !isAnnotated(s, "changesStable"))
+    val body = checkAll(pure, s"@pure of ${sym.name.show}", failed(unstable.map(why => s"@stable of ${sym.name.show}: $why").toSeq ++
+      unexpected.map(s => s"@changesStable of ${sym.name.show}: the method of ${s.owner.name.show} is not"),
+      finish(branch(rhs, resRep)(using run), sym.info.finalResultType)))
     val overrides = sym.allOverriddenSymbols.nonEmpty && inherited.nonEmpty && inherited != pre
     if (overrides) assume(inherited.flatten, checkAll(pre, s"require of ${sym.name.show}, which has to hold when that of the method it overrides does", body))
     else assume(pre.flatten, body)
@@ -1666,7 +1815,7 @@ class ContractsExtraction(inoxCtx: inox.Context)(using override val dottyCtx: Do
       case ("&&", List(b)) if q == xt.BooleanType() => both(tr(qual.get), tr(b))
       case ("||", List(b)) if q == xt.BooleanType() =>
         val (l, r) = (tr(qual.get), tr(b))
-        if (hasAssignment(r)) xt.IfExpr(l, xt.BooleanLiteral(true).setPos(pos), r).setPos(pos) else xt.Or(l, r).setPos(pos)
+        if (hasAssignment(l) || hasAssignment(r)) ifThenElse(l, xt.BooleanLiteral(true).setPos(pos), r) else xt.Or(l, r).setPos(pos)
       case ("unary_!", Nil) if q == xt.BooleanType() => xt.Not(tr(qual.get)).setPos(pos)
       case ("&" | "|" | "^", List(b)) if q == xt.BooleanType() =>
         lets(Seq((tr(qual.get), q), (tr(b), q))) { vs => (decoded match {
@@ -1799,9 +1948,15 @@ class ContractsExtraction(inoxCtx: inox.Context)(using override val dottyCtx: Do
     case _ => false
   }
 
+  private def isWrapper(sym: Symbol): Boolean =
+    sym.exists && Set("scala.Predef", "scala.LowPriorityImplicits", "scala.runtime.ScalaRunTime")(nameOf(sym.owner)) && {
+      val name = sym.name.decode.toString
+      name.startsWith("wrap") || name.endsWith("ArrayOps") || name == "copyArrayToImmutableIndexedSeq"
+    }
+
   /** The array of an expression that wraps it in a collection. */
   private def underlying(t: tpd.Tree): tpd.Tree = t match {
-    case Trees.Apply(_, List(x)) if x.tpe.widen.derivesFrom(defn.ArrayClass) => x
+    case Trees.Apply(f, List(x)) if x.tpe.widen.derivesFrom(defn.ArrayClass) && isWrapper(tpd.methPart(f).symbol) => x
     case _ => t
   }
 
@@ -1882,7 +2037,7 @@ class ContractsExtraction(inoxCtx: inox.Context)(using override val dottyCtx: Do
       case ("forall", List(Function(List(p), body))) => let("option", Obj, tr(o))(v => xt.IfExpr(isDefined(v), on(p, body, v, rep), xt.BooleanLiteral(true).setPos(pos)).setPos(pos))
       case ("exists", List(Function(List(p), body))) => let("option", Obj, tr(o))(v => xt.IfExpr(isDefined(v), on(p, body, v, rep), xt.BooleanLiteral(false).setPos(pos)).setPos(pos))
       case ("map", List(Function(List(p), body))) =>
-        let("option", Obj, tr(o))(v => xt.IfExpr(isDefined(v), some(on(p, body, v, repOf(body.tpe)), repOf(body.tpe)), moduleValue(requiredModule("scala.None"))).setPos(pos))
+        let("option", Obj, tr(o))(v => xt.IfExpr(isDefined(v), let("mapped", repOf(body.tpe), on(p, body, v, repOf(body.tpe)))(some(_, repOf(body.tpe))), moduleValue(requiredModule("scala.None"))).setPos(pos))
       case _ => general(t, Some(o), sym, args, rep)
     }
   }
@@ -2000,7 +2155,7 @@ class ContractsExtraction(inoxCtx: inox.Context)(using override val dottyCtx: Do
       val what = if (isInit) s"require of ${sym.owner.name.show}" else s"require of ${sym.name.decode.show}"
       val result = repOfResult(sym, rep)
       val value =
-        if (pure && !isInit) {
+        if (pure && (!isInit || isModelled(sym))) {
           applyPure(sym, recv.getOrElse(thisValue(sym.owner)), vs, rep)
         } else if (isGetter(sym) && valueNow(sym, vs, ctx).isDefined) {
           let("result", result, valueNow(sym, vs, ctx).get) { res =>
@@ -2018,7 +2173,7 @@ class ContractsExtraction(inoxCtx: inox.Context)(using override val dottyCtx: Do
               if (readers(name) || isInit) Nil else newContents()
             else unknownCode()
           val res = unknown(result, sym.name.decode.show)
-          val post = if (!sym.exists || isInit) Nil else ensures(sym, vs, res, ctx).flatten
+          val post = if (!sym.exists || isInit && !isModelled(sym)) Nil else ensures(sym, vs, res, ctx).flatten
           val lengths =
             if (rep != Obj || result != Obj || !sym.exists) Nil
             else if (isScala(sym) && hasFixedLength(t.tpe) && args.nonEmpty && repOf(args.head.tpe) == xt.Int32Type() && args.size <= 3 &&
@@ -2035,7 +2190,9 @@ class ContractsExtraction(inoxCtx: inox.Context)(using override val dottyCtx: Do
           }
           seq(changed, assume(post ++ lengths ++ indices, convert(res, result, rep)))
         }
-      val checked = if (env.isSpec) value else checkAll(pre, what, seq(code.toSeq, value))
+      val misplaced = sym.exists && !env.isSpec && !env.changesStable && !isInit && isAnnotated(sym, "changesStable")
+      val checked = if (env.isSpec) value else checkAll(pre, what, seq(code.toSeq,
+        failed(Option.when(misplaced)(s"call of ${sym.name.decode.show}, which is @changesStable, from a method that is not").toSeq, value)))
       if (isNothing(t.tpe) && !env.isSpec) seq(Seq(checked), end(rep)) else checked
     }
   }
@@ -2118,7 +2275,103 @@ class ContractsExtraction(inoxCtx: inox.Context)(using override val dottyCtx: Do
     } finally getting -= sym
 
   private def repOfResult(sym: Symbol, rep: xt.Type): xt.Type =
-    if (!sym.exists || sym.isConstructor) rep else repOf(sym.info.finalResultType)
+    if (!sym.exists || sym.isConstructor && !isModelled(sym)) rep else if (sym.isConstructor) Obj else repOf(sym.info.finalResultType)
+
+  /* ==== Stable methods ==== */
+
+  /** Why the result of the `@stable` method `sym` may change while no `@changesStable` method runs, or None if it can't.
+    * `seen` are the methods that are being checked. */
+  private def instability(sym: Symbol, seen: Set[Symbol]): Option[String] = body(sym) match {
+    case _ if seen(sym) => None
+    case None => Some(s"the body of ${sym.name.show} is not known")
+    case Some((_, rhs)) => instability(rhs, seen + sym)
+  }
+
+  private def firstOf(ts: List[tpd.Tree], seen: Set[Symbol]): Option[String] = ts.iterator.map(instability(_, seen)).find(_.isDefined).flatten
+
+  private def instability(t: tpd.Tree, seen: Set[Symbol]): Option[String] = t match {
+    case _ if t.isType || t.isEmpty => None
+    case _: tpd.Literal | _: tpd.This | _: tpd.Super | _: tpd.Import => None
+    case Trees.Typed(e, _) => instability(e, seen)
+    case Trees.NamedArg(_, e) => instability(e, seen)
+    case Trees.Inlined(_, bindings, e) => firstOf(bindings :+ e, seen)
+    case Trees.Block(stats, e) if Function.unapply(t).isEmpty => firstOf(stats :+ e, seen)
+    case vd: tpd.ValDef if !vd.symbol.is(Lazy) => instability(vd.rhs, seen)
+    case Trees.If(c, a, b) => firstOf(List(c, a, b), seen)
+    case Trees.Match(sel, cases) => firstOf(sel :: cases.flatMap(cd => List(cd.guard, cd.body)), seen)
+    case Trees.WhileDo(c, b) => firstOf(List(c, b), seen)
+    case Trees.SeqLiteral(es, _) => firstOf(es, seen)
+    case Trees.Return(e, _) => instability(e, seen)
+    case Trees.Assign(lhs, rhs) if lhs.symbol.owner.isTerm => instability(rhs, seen)
+    case Trees.Assign(lhs, _) => Some(s"it changes ${lhs.symbol.name.show}")
+    case id: tpd.Ident if id.symbol.owner.isTerm && !id.symbol.is(Method) => None
+    case _: tpd.Ident | _: tpd.Select | _: tpd.Apply | _: tpd.TypeApply =>
+      val fun = tpd.methPart(t)
+      val sym = fun.symbol
+      val qual = (fun match {
+        case Trees.Select(q, _) => Some(q)
+        case id: tpd.Ident => tpd.desugarIdent(id) match { case Trees.Select(q, _) => Some(q) case _ => None }
+        case _ => None
+      }).filterNot(q => q.isType || q.isInstanceOf[tpd.New] || q.symbol.is(Package))
+      val name = sym.name.decode.toString
+      def rest = firstOf(qual.toList ++ tpd.termArgss(t).flatten.map { case Function(_, body) => body case a => a }, seen)
+      if (!sym.exists) Some(s"${t.show} is not known")
+      else if (isVariable(sym)) (if (sym.owner.isClass) changesOf(sym, ofContents = false) else None).orElse(firstOf(qual.toList, seen))
+      else if (isScala(sym) && sym.is(Method) && qual.exists(q => hasContents(q.tpe))) qual.get match {
+        case q: (tpd.Ident | tpd.Select) if q.symbol.owner.isClass && !q.symbol.is(Method) && (readers(name) || name == "getOrElse") && !tpd.termArgss(t).flatten.exists(a => isCode(a.tpe)) =>
+          changesOf(q.symbol, ofContents = true).orElse(rest)
+        case q => Some(s"${q.show} may change")
+      }
+      else if (isPure(sym) || caseClassOf(sym, tpd.termArgss(t).flatten.size).isDefined) rest
+      else if (isScala(sym) && isValue(qual, sym)) rest
+      else if (!isScala(sym) && isFinalMethod(sym) && body(sym).isDefined) instability(sym, seen).orElse(rest)
+      else Some(s"it calls ${sym.name.decode.show}, which is not @stable")
+    case _ => Some("it has code that is not supported")
+  }
+
+  /** Whether the method `sym` of Scala's library or of `java.lang` only computes with immutable values. */
+  private def isValue(qual: Option[tpd.Tree], sym: Symbol): Boolean =
+    Set("scala.math.package", "java.lang.Math", "scala.Predef")(nameOf(sym.owner)) && !Set("println", "print", "printf")(sym.name.toString) || qual.exists { q =>
+      val t = q.tpe.widenExpr.widen
+      repOf(t) != Obj && repOf(t) != xt.UnitType() || t.derivesFrom(defn.OptionClass) || t.derivesFrom(requiredClass("scala.collection.immutable.Iterable")) && !isCode(t, "size")
+    }
+
+  /** Whether the values of this type of Scala's library have elements that may change. */
+  private def hasContents(tpe: Type): Boolean = {
+    val t = tpe.widenExpr.widen
+    t.derivesFrom(defn.ArrayClass) || t.derivesFrom(requiredClass("scala.collection.IterableOnce")) && !t.derivesFrom(requiredClass("scala.collection.immutable.Iterable")) && !t.derivesFrom(defn.OptionClass)
+  }
+
+  /** Why the variable `sym`, or the elements of this collection, may change outside of the `@changesStable` methods. */
+  private def changesOf(sym: Symbol, ofContents: Boolean): Option[String] = {
+    val name = sym.name.show
+    if (!sym.is(Private)) return Some(s"$name is not private")
+    var found = Option.empty[String]
+    // Those that may see a private field: the top-level class and its companion
+    val top = sym.topLevelClass
+    val roots = List(top, top.linkedClass).filter(_.exists).flatMap(sourceTrees.get(_).orElse(treeOf(top)))
+    if (roots.isEmpty) return Some(s"the class of $name is not known")
+    def isField(t: tpd.Tree) = t match { case _: tpd.Ident | _: tpd.Select => t.symbol == sym case _ => false }
+    def visit(t: tpd.Tree, allowed: Boolean, in: String): Unit = {
+      def children(t: tpd.Tree): Unit = new tpd.TreeTraverser {
+        override def traverse(c: tpd.Tree)(using DottyContext): Unit = if (c eq t) traverseChildren(c) else visit(c, allowed, in)
+      }.traverse(t)
+      def change(what: String) = if (!allowed && found.isEmpty) found = Some(s"$what in $in, which is not @changesStable")
+      t match {
+        case dd: tpd.DefDef if dd.symbol.owner.isClass && !dd.symbol.isConstructor =>
+          visit(dd.rhs, isAnnotated(dd.symbol, "changesStable"), dd.symbol.name.show)
+        case Trees.Assign(lhs, rhs) if isField(lhs) => change(s"$name is assigned"); children(lhs); visit(rhs, allowed, in)
+        case Trees.Select(q, m) if ofContents && isField(q) && t.symbol.is(Method) =>
+          if (!readers(m.decode.toString) && m.decode.toString != "getOrElse") change(s"${m.decode} may change $name")
+          children(q)
+        case vd: tpd.ValDef if vd.symbol == sym => children(vd)
+        case _ if ofContents && isField(t) => if (found.isEmpty) found = Some(s"$name may be changed through another reference, from $in")
+        case _ => children(t)
+      }
+    }
+    roots.foreach(visit(_, allowed = false, top.name.show))
+    found
+  }
 
   /* ==== Units ==== */
 
@@ -2128,8 +2381,10 @@ class ContractsExtraction(inoxCtx: inox.Context)(using override val dottyCtx: Do
     val shared = sharedVariables(tree)
     val self = xt.ValDef.fresh("this", Obj).setPos(pos)
     proc.classes = cls.ownersIterator.filter(o => o.isClass && !o.is(Package)).toList
-    given env: Env = Env(Some(proc), shared = shared, thiss = List(cls -> self.toVariable),
-      epoch = Some(self.toVariable)) // any value: only the later ones have to differ
+    val changes = sym.is(Method) && isAnnotated(sym, "changesStable")
+    if (changes) proc.epoch = Some(xt.ValDef.fresh("epoch", Obj).setPos(pos))
+    given env: Env = Env(Some(proc), shared = shared, thiss = List(cls -> self.toVariable), changesStable = changes,
+      epoch = Some(proc.epoch.getOrElse(self).toVariable)) // any value: only the later ones have to differ
     // The variables of the classes that enclose the method, which it uses through `this`
     def add(s: Symbol, th: Symbol): Unit =
       if (s.exists && isVariable(s) && s.owner.isClass && !proc.heap.contains((s, th)) && (th == cls || cls.ownersIterator.contains(th)) && th.derivesFrom(s.owner))
@@ -2172,10 +2427,12 @@ class ContractsExtraction(inoxCtx: inox.Context)(using override val dottyCtx: Do
     proc.relations = proc.heap.keys.toSeq.map(_._2).distinct.flatMap(th =>
       relationsIn(th).filter(r => proc.heap.contains((r.sym, th))).map(_ -> th))
     val before = checks
+    val isKnown = if (implementing(cls)) Seq(xt.Assume(isInstance(cls, self.toVariable), xt.UnitLiteral().setPos(pos)).setPos(pos)) else Nil
     // A constructor establishes the relations
-    val main = if (sym == cls) code else seq(assumeRelations(withLocals = false)(using env, pos), code)
+    val main = seq(isKnown ++ (if (sym == cls) Nil else assumeRelations(withLocals = false)(using env, pos)), code)
+    val timed = proc.epoch.foldRight(main)((e, b) => xt.LetVar(e, unknown(Obj, "epoch"), b).setPos(pos))
     val body = proc.heap.toSeq.foldRight(xt.LetVar(proc.version.setPos(pos), unknown(Obj, "state"), xt.LetVar(proc.contents.setPos(pos), unknown(Obj, "contents"),
-      xt.LetVar(proc.elements.setPos(pos), unknown(Obj, "elements"), main).setPos(pos)).setPos(pos)).setPos(pos): xt.Expr) { case (((field, _), vd), b) => xt.LetVar(vd, anyValueOf(field), b).setPos(pos) }
+      xt.LetVar(proc.elements.setPos(pos), unknown(Obj, "elements"), timed).setPos(pos)).setPos(pos)).setPos(pos): xt.Expr) { case (((field, _), vd), b) => xt.LetVar(vd, anyValueOf(field), b).setPos(pos) }
     if (checks > before || vacuity) {
       val whole = seq(Seq(body), endCheck)
       // Each region is verified in a function of its own, where the others are not relevant
@@ -2447,6 +2704,10 @@ class ContractsExtraction(inoxCtx: inox.Context)(using override val dottyCtx: Do
     }
   }
 
+  /** The methods of libraries whose contracts are trusted, by class. */
+  def modelled: Seq[(String, Seq[String])] =
+    models.keys.toSeq.groupBy(_.owner).toSeq.map((c, ms) => nameOf(c) -> ms.map(m => if (m.isConstructor) "a constructor" else m.name.show))
+
   /** The functions that verify the definitions of each of these parts of a compilation unit. */
   def extract(unit0: tpd.Tree, parts0: Seq[Seq[tpd.Tree]]): Seq[Seq[xt.FunDef]] = {
     val unit = withoutLocalSpecs.transform(unit0)
@@ -2464,4 +2725,10 @@ class ContractsExtraction(inoxCtx: inox.Context)(using override val dottyCtx: Do
     }
     res.map(functions.values.toSeq ++ _)
   }
+}
+
+object ContractsExtraction {
+  /** Whether `sym` has the contracts of a class of a library, or is the companion object of such a trait. */
+  def isModel(sym: Symbol)(using DottyContext): Boolean =
+    List(sym, sym.linkedClass).exists(s => s.exists && s.annotations.exists(_.symbol.showFullName == "stainless.annotation.contracts.model"))
 }

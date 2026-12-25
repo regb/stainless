@@ -68,13 +68,13 @@ class AllowUnsupportedSuite extends AnyFunSuite {
   test("the valid conditions are proved, and the others are not") {
     val stats = verify(Seq("frontends/benchmarks/allow-unsupported/Contracts.scala")).stats
     // Some of the classes are supported, and verified as usual
-    assert(stats.total == 66 && stats.valid == 43 && stats.invalid == 23)
+    assert(stats.total == 68 && stats.valid == 44 && stats.invalid == 24)
   }
 
   test("what depends on the state is proved, except in the methods whose name starts with `bad`") {
     // The native Z3 may have been built without floating-point numbers
     val stats = verifyWith("smt-z3", Seq("frontends/benchmarks/allow-unsupported/State.scala")).stats
-    assert(stats.total == 271 && stats.valid == 177 && stats.invalid == 94)
+    assert(stats.total == 270 && stats.valid == 175 && stats.invalid == 95)
   }
 
   test("an unknown call may change what is shared with a closure") {
@@ -84,6 +84,35 @@ class AllowUnsupportedSuite extends AnyFunSuite {
       |  def shared(): Unit = { var i = 0; later(() => i = 5); later(() => ()); assert(i == 0) }
       |}""").stats
     assert(stats.valid == 1 && stats.invalid == 1)
+  }
+
+  test("the contracts of the models of a library are used, and the implementations of the stable methods are checked") {
+    val stats = verify(Seq("frontends/benchmarks/allow-unsupported/Models.scala")).stats
+    assert(stats.total == 49 && stats.valid == 32 && stats.invalid == 17)
+  }
+
+  test("the contracts of a model have to be about methods that exist") {
+    def program(member: String, companion: String) = s"""import stainless.annotation.contracts.*
+      |import stainless.lang.*
+      |@model trait FileModel extends java.io.File { $member }
+      |object FileModel { $companion }
+      |class Test { private var unsupported = 0; def f(n: Int): Unit = assert(n > 0) }
+      |"""
+    assert(verify(program("override def length(): Long = AbstractMethodBody[Long]()", "def apply(path: String): java.io.File = AbstractMethodBody[java.io.File]()")).stats.total == 1)
+    // Without `override`, a constructor and a static method that do not exist, and a body
+    assertThrows[inox.FatalError](verify(program("def size(): Long = AbstractMethodBody[Long]()", "")))
+    assertThrows[inox.FatalError](verify(program("", "def apply(path: Int): java.io.File = AbstractMethodBody[java.io.File]()")))
+    assertThrows[inox.FatalError](verify(program("", "def open(path: String): java.io.File = AbstractMethodBody[java.io.File]()")))
+    assertThrows[inox.FatalError](verify(program("override def length(): Long = 3L", "")))
+  }
+
+  test("a function that is not known may keep the functions it takes, and return another array") {
+    val stats = verify("""class Test(later: (() => Unit) => Unit) {
+      |  private var n = 0; def run(): Unit = { n = 1; later(() => assert(n == 1)) }
+      |  def other(xs: Array[Int]): Array[Int] = Array(1)
+      |  def lengths(xs: Array[Int]): Unit = { assert(other(xs).length == xs.length); assert(xs.map(_ + 1).length == xs.length) }
+      |}""").stats
+    assert(stats.valid == 1 && stats.invalid == 2)
   }
 
   test("a division is checked in a method that has no contract") {
@@ -117,6 +146,22 @@ class AllowUnsupportedSuite extends AnyFunSuite {
     assert(stats.invalid == 3 && stats.unknown == 0)
   }
 
+  test("the fields that implement a method satisfy its contract") {
+    val stats = verify("""import stainless.lang.*
+      |import stainless.annotation.pure
+      |trait Window { private var unsupported = 0
+      |  @pure def width: Int = { AbstractMethodBody[Int]() }.ensuring(_ >= 0)
+      |  def height: Int = { AbstractMethodBody[Int]() }.ensuring(_ >= 0)
+      |}
+      |class Good(override val width: Int) extends Window { private var unsupported = 0; StaticChecks.require(width >= 0); override val height: Int = width / 2 }
+      |class BadParameter(override val width: Int) extends Window { private var unsupported = 0; override val height: Int = 3 }
+      |class BadValue extends Window { private var unsupported = 0; override val width: Int = -5; override lazy val height: Int = -3 }
+      |case class Known(override val width: Int) extends Window { private var unsupported = 0; StaticChecks.require(width > 7); override val height: Int = 3 }
+      |object Uses { private var unsupported = 0; def f(): Unit = { val w: Window = new Known(9); assert(w.width > 7) }; def bad(w: Window): Unit = assert(w.width > 7) }
+      |""").stats
+    assert(stats.invalid == 4 && stats.unknown == 0)
+  }
+
   test("an assumption is trusted, and the elements of a constant sequence are known") {
     val stats = verify("""import stainless.lang.StaticChecks.{assert, assume}
       |class Test(read: () => Int) {
@@ -135,9 +180,10 @@ class AllowUnsupportedSuite extends AnyFunSuite {
         |  private var unsupported = 0; 
         |  def never(n: Int): Unit = { require(n > 0 && n < 0); assert(n == 7) }
         |  def possible(n: Int): Unit = { require(n > 0); assert(n >= 1) }
+        |  def effects(d: java.util.Date): Unit = { val s = d.after(d) || (!d.before(d) && (d.after(d) || d.before(d))); unsupported = 1; assert(unsupported == 1) }
         |}""".stripMargin)
       val stats = verify(Seq(file.toString), frontend.optVacuity(true)).stats
-      assert(stats.valid == 3 && stats.invalid >= 1)
+      assert(stats.valid == 4 && stats.invalid >= 1)
     } finally Files.delete(file)
   }
 }

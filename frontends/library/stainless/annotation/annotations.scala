@@ -38,6 +38,34 @@ object contracts {
     * returns. */
   @ignore
   class immediate extends StaticAnnotation
+
+  /** The annotated method returns the same value for the same arguments, until a `@changesStable` method runs.
+    *
+    * Its implementations may only read private state that is only changed in `@changesStable` methods, and call methods
+    * that are `@stable` or `@pure`, which is checked. */
+  @ignore
+  class stable extends StaticAnnotation
+
+  /** The annotated method may change the values of the `@stable` ones. It can only be called by such methods, which is
+    * checked, or by code that is not verified, such as a library that calls a listener. */
+  @ignore
+  class changesStable extends StaticAnnotation
+
+  /** The annotated trait has the contracts of the class of a library that it extends, which are trusted: Stainless uses
+    * them at the calls of the methods of the library. The trait is never implemented.
+    *
+    * {{{
+    * @model trait ComponentModel extends java.awt.Component {
+    *   override def getWidth(): Int = { AbstractMethodBody[Int]() }.ensuring(_ >= 0)
+    * }
+    * }}}
+    *
+    * There, a `@pure` method always returns the same value for the same arguments, whatever runs in between.
+    *
+    * In the companion object of the trait, `apply` has the contract of a constructor, and the other methods have those of
+    * the static methods. */
+  @ignore
+  class model extends StaticAnnotation
 }
 
 /** Keeps the annotated definition for GenC, which verification ignores or treats as `@extern`.
