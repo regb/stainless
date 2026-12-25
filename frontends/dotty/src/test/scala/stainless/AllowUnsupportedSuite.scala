@@ -93,7 +93,7 @@ class AllowUnsupportedSuite extends AnyFunSuite {
 
   test("a model may be about fields, and about the methods of an object that is its first parameter") {
     val stats = verifyWith("smt-z3", Seq("frontends/benchmarks/allow-unsupported/FieldModels.scala")).stats
-    assert(stats.total == 23 && stats.valid == 13 && stats.invalid == 10)
+    assert(stats.total == 34 && stats.valid == 21 && stats.invalid == 13)
   }
 
   test("the contracts of a model have to be about methods that exist") {

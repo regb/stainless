@@ -71,7 +71,10 @@ object contracts {
     * object ComponentModel {
     *   def getHeight(self: java.awt.Component): Int = { AbstractMethodBody[Int]() }.ensuring(_ >= 0)
     * }
-    * }}} */
+    * }}}
+    *
+    * A class that is final or sealed is the self type of the trait instead, and all of its contracts are in the companion
+    * object: `@model trait BufferModel { this: java.nio.ByteBuffer => }`. */
   @ignore
   class model extends StaticAnnotation
 }

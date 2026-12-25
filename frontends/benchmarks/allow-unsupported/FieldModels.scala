@@ -15,6 +15,31 @@ object DimensionModel {
   def setSize(self: java.awt.Dimension, width: Int, height: Int): Unit = { require(width >= 0 && height >= 0); AbstractMethodBody[Unit]() }
 }
 
+// A final class, and a sealed one
+@model trait OptionalIntModel { this: java.util.OptionalInt => }
+object OptionalIntModel {
+  def of(value: Int): java.util.OptionalInt = { AbstractMethodBody[java.util.OptionalInt]() }.ensuring(res => res.getAsInt() == value)
+  @pure def getAsInt(self: java.util.OptionalInt): Int = AbstractMethodBody[Int]()
+}
+@model trait BufferModel { this: java.nio.Buffer => }
+object BufferModel {
+  @pure def capacity(self: java.nio.Buffer): Int = { AbstractMethodBody[Int]() }.ensuring(res => res >= 0)
+}
+@model trait IntBufferModel { this: java.nio.IntBuffer => }
+object IntBufferModel {
+  def allocate(size: Int): java.nio.IntBuffer = { require(size >= 0); AbstractMethodBody[java.nio.IntBuffer]() }.ensuring(res => res.capacity() == size)
+  def get(self: java.nio.IntBuffer, index: Int): Int = { require(0 <= index && index < self.capacity()); AbstractMethodBody[Int]() }
+}
+
+class Finals {
+  private var buffer = java.nio.IntBuffer.allocate(3)
+  def static(n: Int): Unit = assert(java.util.OptionalInt.of(n).getAsInt() == n)
+  def badStatic(n: Int): Unit = assert(java.util.OptionalInt.of(n).getAsInt() == n + 1)
+  def index(): Unit = { val b = java.nio.IntBuffer.allocate(8); b.get(7) }
+  def badIndex(): Unit = { val b = java.nio.IntBuffer.allocate(8); b.get(8) }
+  def badField(): Unit = buffer.get(2)
+}
+
 class Fields(size: java.awt.Dimension, other: () => Unit) {
   private var unsupported = 0
   def read(): Unit = assert(size.width >= 0 && size.width + 1 > 0)
