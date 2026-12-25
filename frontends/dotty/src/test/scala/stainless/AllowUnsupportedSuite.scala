@@ -91,6 +91,11 @@ class AllowUnsupportedSuite extends AnyFunSuite {
     assert(stats.total == 49 && stats.valid == 32 && stats.invalid == 17)
   }
 
+  test("a model may be about fields, and about the methods of an object that is its first parameter") {
+    val stats = verifyWith("smt-z3", Seq("frontends/benchmarks/allow-unsupported/FieldModels.scala")).stats
+    assert(stats.total == 23 && stats.valid == 13 && stats.invalid == 10)
+  }
+
   test("the contracts of a model have to be about methods that exist") {
     def program(member: String, companion: String) = s"""import stainless.annotation.contracts.*
       |import stainless.lang.*
@@ -104,6 +109,9 @@ class AllowUnsupportedSuite extends AnyFunSuite {
     assertThrows[inox.FatalError](verify(program("", "def apply(path: Int): java.io.File = AbstractMethodBody[java.io.File]()")))
     assertThrows[inox.FatalError](verify(program("", "def open(path: String): java.io.File = AbstractMethodBody[java.io.File]()")))
     assertThrows[inox.FatalError](verify(program("override def length(): Long = 3L", "")))
+    // A method and a field of the object that do not exist
+    assertThrows[inox.FatalError](verify(program("", "def size(self: java.io.File): Long = AbstractMethodBody[Long]()")))
+    assertThrows[inox.FatalError](verify(program("", "def size_=(self: java.io.File, value: Long): Unit = AbstractMethodBody[Unit]()")))
   }
 
   test("a function that is not known may keep the functions it takes, and return another array") {

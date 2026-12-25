@@ -85,7 +85,9 @@ class ContractsExtraction(inoxCtx: inox.Context)(using override val dottyCtx: Do
   private lazy val modelTraits: LinkedHashMap[Symbol, Symbol] = {
     val res = LinkedHashMap.empty[Symbol, Symbol]
     topLevelClasses.filter(td => ContractsExtraction.isModel(td.symbol) && !td.symbol.is(ModuleClass)).foreach { td =>
-      val target = td.symbol.info.parents.map(_.typeSymbol).find(_ != defn.ObjectClass).getOrElse(modelError(td, "it has to extend the class that it is about"))
+      // The compiler adds `js.Object` to the parents of what extends a JavaScript trait
+      val parents = td.symbol.info.parents.map(_.typeSymbol).filter(_ != defn.ObjectClass)
+      val target = parents.find(nameOf(_) != "scala.scalajs.js.Object").orElse(parents.headOption).getOrElse(modelError(td, "it has to extend the class that it is about"))
       if (!td.symbol.is(Trait)) modelError(td, "it has to be a trait")
       if (res.contains(target)) modelError(td, s"${target.name.show} has another model")
       res(target) = td.symbol
@@ -105,9 +107,15 @@ class ContractsExtraction(inoxCtx: inox.Context)(using override val dottyCtx: Do
   private def modelError(t: tpd.Tree, why: String): Nothing =
     inoxCtx.reporter.fatalError(dottyPosToInoxPos(t.sourcePos), s"This @model is not valid: $why")
 
-  /** The contracts of the methods and constructors of libraries, by method. */
-  private lazy val models: LinkedHashMap[Symbol, tpd.DefDef] = {
+  /** The contracts of the methods, constructors and fields of libraries, by method or field. That of a field is of reading it. */
+  private def models: LinkedHashMap[Symbol, tpd.DefDef] = allModels._1
+
+  /** The contracts of assigning the variables of libraries. */
+  private def setters: LinkedHashMap[Symbol, tpd.DefDef] = allModels._2
+
+  private lazy val allModels: (LinkedHashMap[Symbol, tpd.DefDef], LinkedHashMap[Symbol, tpd.DefDef]) = {
     val res = LinkedHashMap.empty[Symbol, tpd.DefDef]
+    val assignments = LinkedHashMap.empty[Symbol, tpd.DefDef]
     val defs = topLevelClasses
     def methods(cls: Symbol) = defs.filter(_.symbol == cls).flatMap(_.rhs.asInstanceOf[tpd.Template].body).collect {
       case dd: tpd.DefDef if !dd.symbol.isConstructor && !dd.symbol.is(Synthetic) => dd
@@ -131,12 +139,47 @@ class ContractsExtraction(inoxCtx: inox.Context)(using override val dottyCtx: Do
         val candidates = if (isInit) target.info.decl(nme.CONSTRUCTOR).alternatives.map(_.symbol) else target.companionModule.info.member(dd.symbol.name).alternatives.map(_.symbol)
         candidates.filter(m => sameTypes(m, dd.symbol) && dd.symbol.info.finalResultType =:= (if (isInit) target.typeRef else m.info.finalResultType)) match {
           case List(m) => res(m) = dd
-          case _ => modelError(dd, s"${target.name.show} has no such ${if (isInit) "constructor" else "static method"}")
+          case _ => fieldModel(target, dd)
         }
       }
     }
-    res
+    // `def width(self: C): Int` and `def width_=(self: C, value: Int): Unit` are about the field `width` of C, and `def f(self: C, x: Int): Int`
+    // about its method `f(x)`. No method can override a field, nor those of a JavaScript class
+    def fieldModel(target: Symbol, dd: tpd.DefDef): Unit = {
+      val name = dd.symbol.name.toString
+      val (selfs, params) = dd.symbol.info.paramInfoss.flatten.splitAt(1)
+      val result = dd.symbol.info.finalResultType
+      // The types of the members of a generic class are not compared
+      def same(as: List[Type], bs: List[Type]) = as.size == bs.size && (target.typeParams.nonEmpty || as.zip(bs).forall(_ =:= _))
+      def members(name: String) = if (selfs.exists(_.classSymbol == target)) target.info.decls.toList.filter(m => m.isTerm && m.name.toString == name) else Nil
+      val read = members(name).filter(m => if (isField(m)) params.isEmpty && same(List(m.info.widenExpr), List(result))
+        else m.is(Method) && !m.isConstructor && same(formals(m) :+ m.info.finalResultType, params :+ result))
+      val written = if (name.endsWith("_=")) members(name.stripSuffix("_=")).filter(m => isField(m) && m.is(Mutable) && same(List(m.info.widenExpr), params)) else Nil
+      (read, written) match {
+        case (List(m), Nil) =>
+          if (isField(m) && m.is(Mutable) && Seq("pure", "stable").exists(annotationsIn(dd.symbol, _).nonEmpty)) modelError(dd, s"$name can be assigned")
+          res(m) = dd
+          withSelf += dd.symbol
+        case (_, List(f)) => assignments(f) = dd
+        case _ => modelError(dd, s"${target.name.show} has no such constructor, method or field")
+      }
+    }
+    (res, assignments)
   }
+
+  /** The models that have the object as their first parameter. */
+  private val withSelf = LinkedHashSet.empty[Symbol]
+
+  /** The parameters of `dd`, which has the contract of `sym`, with their values. */
+  private def bindings(sym: Symbol, dd: tpd.DefDef, args: Seq[(xt.Expr, xt.Type)], ctx: Env): Option[(List[Symbol], Seq[(xt.Expr, xt.Type)])] = {
+    val params = paramSymbols(dd)
+    val all = if (withSelf(dd.symbol)) ctx.thiss.find((c, _) => c.derivesFrom(sym.owner)).map((_, self) => (self, Obj) +: args) else Some(args)
+    all.filter(_.size == params.size).map(params -> _)
+  }
+
+  /** Whether `sym` is a property of a JavaScript object: it may give anything when it is read, whatever was assigned to it. */
+  private def isProperty(sym: Symbol): Boolean = jsAny.exists && sym.exists && sym.owner.isClass && isField(sym) && sym.owner.derivesFrom(jsAny)
+  private lazy val jsAny: Symbol = getClassIfDefined("scala.scalajs.js.Any")
 
   /** What `sym` returns: the instance for a constructor. */
   private def resultOf(sym: Symbol): Type = if (sym.isConstructor) sym.owner.typeRef else sym.info.finalResultType
@@ -261,8 +304,17 @@ class ContractsExtraction(inoxCtx: inox.Context)(using override val dottyCtx: Do
     if (effects.isEmpty) last else xt.Block(effects, last).setPos(pos)
   }
 
+  /** The values of type Double that are bound to a converted integer. */
+  private val fromInt = scala.collection.mutable.HashMap.empty[xt.Expr, xt.Variable]
+
   private def let(name: String, tpe: xt.Type, value: xt.Expr)(body: xt.Expr => xt.Expr)(using pos: SourcePosition): xt.Expr = value match {
     case _: xt.Variable | _: xt.Literal[?] => body(value)
+    case xt.FunctionInvocation(id, tps, Seq(int)) if tpe == xt.FPType(11, 53) && id.name == "int32_to_float64" =>
+      // It converts back to the same integer, which the solvers need not show. This one can't be a variable that is assigned
+      val source = xt.ValDef.fresh("int", xt.Int32Type()).setPos(pos)
+      val vd = xt.ValDef.fresh(name, tpe).setPos(pos)
+      fromInt(vd.toVariable) = source.toVariable
+      xt.Let(source, int, xt.Let(vd, xt.FunctionInvocation(id, tps, Seq(source.toVariable.setPos(pos))).setPos(pos), body(vd.toVariable.setPos(pos))).setPos(pos)).setPos(pos)
     case _ =>
       val vd = xt.ValDef.fresh(name, tpe).setPos(pos)
       xt.Let(vd, value, body(vd.toVariable.setPos(pos))).setPos(pos)
@@ -362,6 +414,7 @@ class ContractsExtraction(inoxCtx: inox.Context)(using override val dottyCtx: Do
           same(xt.LessThan(zero, xs.head).setPos(pos), xt.FPLessThan(fpZero, res).setPos(pos)))
       }, Seq(e))
     case (_, xt.FPType(ex, s)) => xt.FPCast(ex, s, rm.setPos(pos), e)
+    case (_: xt.FPType, xt.BVType(_, 32)) if fromInt.contains(e) => fromInt(e)
     // The JVM saturates, and gives 0 for NaN. The sign is a lemma, as above
     case (xt.FPType(ex, sig), xt.BVType(_, n)) =>
       apply(function(NoSymbol, s"${repName(from)}_to_${repName(to)}", Seq(from), to) { (xs, res) =>
@@ -383,7 +436,10 @@ class ContractsExtraction(inoxCtx: inox.Context)(using override val dottyCtx: Do
   private def isModelled(sym: Symbol): Boolean = models.contains(sym)
 
   private def annotationsOf(sym: Symbol, name: String): List[tpd.Tree] =
-    (sym.annotations ++ (if (isModelled(sym)) models(sym).symbol.annotations else Nil)).filter(a => Seq("stainless.annotation.", "stainless.annotation.contracts.").exists(p => a.symbol.showFullName == p + name)).flatMap(a => a.arguments.headOption.orElse(Some(tpd.EmptyTree)))
+    annotationsIn(sym, name) ++ (if (isModelled(sym)) annotationsIn(models(sym).symbol, name) else Nil)
+
+  private def annotationsIn(sym: Symbol, name: String): List[tpd.Tree] =
+    sym.annotations.filter(a => Seq("stainless.annotation.", "stainless.annotation.contracts.").exists(p => a.symbol.showFullName == p + name)).flatMap(a => a.arguments.headOption.orElse(Some(tpd.EmptyTree)))
 
   /** What the `require`s of a class or of a block say about their variables and fields, by the one that each conjunct is
     * about. Those of a class are its invariant. */
@@ -556,8 +612,9 @@ class ContractsExtraction(inoxCtx: inox.Context)(using override val dottyCtx: Do
     val args = args0 zip formals(sym).map(repOf)
     def own(s: Symbol): Seq[Option[xt.Expr]] =
       definitionOf(s) match {
-        case Some(dd: tpd.DefDef) if !dd.rhs.isEmpty && paramSymbols(dd).size == args.size =>
-          bodySpecs(dd.rhs)._1.flatMap(conjuncts).filter(Callable.unapply(_).isEmpty).map(specify(_)(using bind(ctx, paramSymbols(dd), args)))
+        case Some(dd: tpd.DefDef) if !dd.rhs.isEmpty => bindings(s, dd, args, ctx).toList.flatMap { (params, values) =>
+          bodySpecs(dd.rhs)._1.flatMap(conjuncts).filter(Callable.unapply(_).isEmpty).map(specify(_)(using bind(ctx, params, values)))
+        }
         case _ => Nil
       }
     (sym +: sym.allOverriddenSymbols.toList).iterator.map(own).find(_.nonEmpty).getOrElse(Nil)
@@ -578,11 +635,12 @@ class ContractsExtraction(inoxCtx: inox.Context)(using override val dottyCtx: Do
     val res = (res0, repOf(resultOf(sym)))
     (sym +: (if (inherited) sym.allOverriddenSymbols.toList else Nil)).flatMap { s =>
       fieldSpecs(s).map(specify(_)(using bind(ctx, Seq(s), Seq(res)))) ++ (definitionOf(s) match {
-        case Some(dd: tpd.DefDef) if !dd.rhs.isEmpty && paramSymbols(dd).size == args.size =>
+        case Some(dd: tpd.DefDef) if !dd.rhs.isEmpty => bindings(s, dd, args, ctx).toList.flatMap { (params, values) =>
           bodySpecs(dd.rhs)._2.flatMap {
-            case Function(List(r), body) => conjuncts(body).map(specify(_)(using bind(ctx, r.symbol :: paramSymbols(dd), res +: args)))
+            case Function(List(r), body) => conjuncts(body).map(specify(_)(using bind(ctx, r.symbol :: params, res +: values)))
             case _ => Nil
           }
+        }
         case _ => Nil
       })
     }
@@ -594,7 +652,7 @@ class ContractsExtraction(inoxCtx: inox.Context)(using override val dottyCtx: Do
 
   private val transparent = LinkedHashMap.empty[Symbol, Boolean]
 
-  private def isVariable(sym: Symbol): Boolean = sym.is(Mutable) && !sym.is(Method) || sym.is(Mutable) && sym.is(Accessor)
+  private def isVariable(sym: Symbol): Boolean = (sym.is(Mutable) && !sym.is(Method) || sym.is(Mutable) && sym.is(Accessor)) && !isProperty(sym)
 
   /** Whether `sym` can't be overridden, and only depends on immutable values: it is then equal to its body. */
   private def isTransparent(sym: Symbol): Boolean = transparent.getOrElse(sym, {
@@ -616,7 +674,7 @@ class ContractsExtraction(inoxCtx: inox.Context)(using override val dottyCtx: Do
   }
 
   private def body(sym: Symbol): Option[(List[Symbol], tpd.Tree)] =
-    if (isScala(sym) || isModelled(sym) || isVariable(sym) || sym.isConstructor || annotationsOf(sym, "extern").nonEmpty) None
+    if (isScala(sym) || isModelled(sym) || isVariable(sym) || isProperty(sym) || sym.isConstructor || annotationsOf(sym, "extern").nonEmpty) None
     else definitionOf(sym) match {
       case Some(dd: tpd.DefDef) if !dd.rhs.isEmpty => Some((paramSymbols(dd), bodySpecs(dd.rhs)._3))
       case Some(vd: tpd.ValDef) if !vd.rhs.isEmpty => Some((Nil, vd.rhs))
@@ -642,8 +700,8 @@ class ContractsExtraction(inoxCtx: inox.Context)(using override val dottyCtx: Do
   })
 
   private def isStable(sym: Symbol): Boolean =
-    nameOf(sym) == "java.nio.ByteOrder.nativeOrder" ||
-    !isVariable(sym) && !sym.is(Method) || sym.is(StableRealizable) && !isVariable(sym) || sym.is(ParamAccessor) && !sym.is(Mutable) || sym.is(CaseAccessor) && !sym.is(Mutable)
+    nameOf(sym) == "java.nio.ByteOrder.nativeOrder" || !isProperty(sym) && (
+    !isVariable(sym) && !sym.is(Method) || sym.is(StableRealizable) && !isVariable(sym) || sym.is(ParamAccessor) && !sym.is(Mutable) || sym.is(CaseAccessor) && !sym.is(Mutable))
 
   private def isPure(sym: Symbol): Boolean = isStable(sym) || !isVariable(sym) && (isAnnotated(sym, "pure") || isAnnotated(sym, "stable")) || isTransparent(sym)
 
@@ -1140,7 +1198,8 @@ class ContractsExtraction(inoxCtx: inox.Context)(using override val dottyCtx: Do
 
   private def isScala(sym: Symbol): Boolean = {
     val name = sym.fullName.toString
-    name.startsWith("scala.") && !name.startsWith("scala.concurrent") || name.startsWith("java.lang.") || name.startsWith("java.util.Arrays") ||
+    // That of Scala.js is JavaScript's, whose code may run that of the program
+    name.startsWith("scala.") && !name.startsWith("scala.concurrent") && !name.startsWith("scala.scalajs") || name.startsWith("java.lang.") || name.startsWith("java.util.Arrays") ||
       name.startsWith("java.util.Random")
   }
 
@@ -1367,6 +1426,13 @@ class ContractsExtraction(inoxCtx: inox.Context)(using override val dottyCtx: Do
     else if (env.isSpec && q.forall(_.isInstanceOf[tpd.This]) && env.vals.contains(sym)) convert(env.vals(sym), field, rep)
     else if (isModuleRef(sym) && sym.isStatic) moduleValue(sym)
     else if (sym.isStatic && q.forall(_.symbol.is(Package))) convert(unknown(field), field, rep)
+    else if ((isProperty(sym) || isModelled(sym) && isVariable(sym)) && q.isDefined && (!env.isSpec || isPure(sym))) let("object", Obj, convert(tr(q.get), repOf(q.get.tpe), Obj)) { obj =>
+      if (isPure(sym)) applyPure(sym, obj, Nil, rep)
+      else let("property", field, if (isProperty(sym)) unknown(field, sym.name.show) else fieldAt(sym, obj, env.proc.get.version.toVariable.setPos(pos))) { v =>
+        assume(ensures(sym, Nil, v, Env(None, thiss = List(sym.owner -> obj))).flatten, convert(v, field, rep))
+      }
+    }
+    else if (isProperty(sym)) { if (env.isSpec) throw new Unspecifiable else unknown(rep) }
     else if (isVariable(sym)) heapField(q, sym) match {
       case Some(vd) => vd.toVariable.setPos(pos)
       case None if env.state.contains(sym) && q.exists(_.isInstanceOf[tpd.This]) => env.state(sym)
@@ -1388,13 +1454,22 @@ class ContractsExtraction(inoxCtx: inox.Context)(using override val dottyCtx: Do
 
   private def assign(lhs: tpd.Tree, rhs: tpd.Tree)(using env: Env, pos: SourcePosition): xt.Expr = {
     val sym = lhs.symbol
-    val value = branch(rhs, repOf(sym.info.finalResultType))
+    val value0 = branch(rhs, repOf(sym.info.finalResultType))
     if (env.isSpec) throw new Unspecifiable
     val q = lhs match {
       case Trees.Select(q, _) => Some(q)
       case id: tpd.Ident if sym.owner.isClass => tpd.desugarIdent(id) match { case Trees.Select(q, _) => Some(q) case _ => None }
       case _ => None
     }
+    def assigned(self: Option[xt.Expr], v: xt.Expr): xt.Expr = setters.get(sym) match {
+      case Some(dd) =>
+        val args = Seq((self.getOrElse(unknown(Obj)), Obj: xt.Type), (v, repOf(sym.info.finalResultType)))
+        checkAll(bodySpecs(dd.rhs)._1.flatMap(conjuncts).map(specify(_)(using bind(Env(None), paramSymbols(dd), args))), s"require of ${sym.name.show}", v)
+      case None => v
+    }
+    if (isProperty(sym)) return let("object", Obj, q.map(e => convert(tr(e), repOf(e.tpe), Obj)).getOrElse(unknown(Obj)))(self =>
+      let("assigned", repOf(sym.info.finalResultType), value0)(v => seq(Seq(assigned(Some(self), v)) ++ newState(), xt.UnitLiteral().setPos(pos))))
+    val value = if (setters.contains(sym)) let("assigned", repOf(sym.info.finalResultType), value0)(assigned(None, _)) else value0
     env.vars.get(sym) match {
       case Some(v) => xt.Assignment(v, checkInvariant(sym, value)).setPos(pos)
       case None => heapField(q, sym) match {
@@ -1706,9 +1781,14 @@ class ContractsExtraction(inoxCtx: inox.Context)(using override val dottyCtx: Do
               case "+" => Seq(implies(Seq(le(zero, l), le(zero, r)), le(zero, res)))
               case "-" => Seq(implies(Seq(le(r, l), le(xt.FPUMinus(most).setPos(pos), r), le(r, most)), le(zero, res)))
               // NaN is only the product of 0 and an infinity
-              case "*" => Seq(implies(Seq(le(zero, l), le(zero, r), or(le(l, most), lt(zero, r)), or(le(r, most), lt(zero, l))), le(zero, res)), neverNegative)
+              case "*" => Seq(implies(Seq(le(zero, l), le(zero, r), or(le(l, most), lt(zero, r)), or(le(r, most), lt(zero, l))), le(zero, res)), neverNegative,
+                // Rounding keeps the order, and 16 times a number is exact. An infinity times 0 is NaN
+                implies(Seq(le(zero, l), le(l, lit(16)), le(zero, r), le(r, most)), le(res, xt.FPMul(rm.setPos(pos), lit(16), r).setPos(pos))),
+                implies(Seq(le(zero, r), le(r, lit(16)), le(zero, l), le(l, most)), le(res, xt.FPMul(rm.setPos(pos), lit(16), l).setPos(pos))))
               case _ => Seq(neverNegative, implies(Seq(le(zero, l), le(l, most), lt(zero, r)), le(zero, res)),
-                implies(Seq(le(zero, l), le(l, r), lt(zero, r), le(r, most)), le(res, lit(1))))
+                implies(Seq(le(zero, l), le(l, r), lt(zero, r), le(r, most)), le(res, lit(1))),
+                // Rounding keeps the order, and twice a number is exact
+                implies(Seq(le(zero, l), le(l, most), le(lit(0.5), r)), le(res, xt.FPAdd(rm.setPos(pos), l, l).setPos(pos))))
             }
             assume(facts, res)
           }
@@ -1787,6 +1867,20 @@ class ContractsExtraction(inoxCtx: inox.Context)(using override val dottyCtx: Do
     }
   }
 
+  /** The parts and the values of `s"..."`, when its result only depends on them: they are strings and numbers. */
+  private def interpolated(context: tpd.Tree, args: tpd.Tree): Option[(List[tpd.Tree], List[tpd.Tree])] = {
+    def elements(t: tpd.Tree): Option[List[tpd.Tree]] = t match {
+      case Trees.Typed(e, _) => elements(e)
+      case Trees.SeqLiteral(es, _) => Some(es)
+      case _ => None
+    }
+    for {
+      parts <- context match { case Trees.Apply(_, List(ps)) => elements(ps) case _ => None }
+      values <- elements(args)
+      if parts.forall(_.isInstanceOf[tpd.Literal]) && values.forall(v => repOf(v.tpe) != Obj && !repOf(v.tpe).isInstanceOf[xt.TupleType])
+    } yield (parts, values)
+  }
+
   private def call(t: tpd.Tree)(using env: Env): xt.Expr = {
     given pos: SourcePosition = positionOf(t)
     val rep = repOf(t.tpe)
@@ -1843,6 +1937,13 @@ class ContractsExtraction(inoxCtx: inox.Context)(using override val dottyCtx: Do
         check(xt.BooleanLiteral(false).setPos(pos), "assert", unknown(rep))
       case ("assume", p :: _) if owner == "scala.Predef" || owner == "stainless.lang.StaticChecks" => xt.Assume(tr(p), xt.UnitLiteral().setPos(pos)).setPos(pos)
       case ("locally" | "identity", List(e)) if owner == "scala.Predef" => tr(e)
+      case ("s", List(a)) if owner == "scala.StringContext" && interpolated(qual.get, a).isDefined =>
+        val (parts, values) = interpolated(qual.get, a).get
+        lets(values.map(v => (tr(v), repOf(v.tpe)))) { vs =>
+          val types = parts.map(_ => xt.StringType()) ++ values.map(v => repOf(v.tpe))
+          val name = "interpolate_" + parts.size + values.map(v => repName(repOf(v.tpe))).mkString("_", "_", "")
+          apply(function(NoSymbol, name, types, xt.StringType())((_, _) => Seq.empty), parts.map(tr) ++ vs)
+        }
       case ("asInstanceOf", Nil) => convert(tr(qual.get), q, rep)
       case ("isInstanceOf", Nil) if q == Obj =>
         t match { case Trees.TypeApply(_, List(tpt)) if tpt.tpe.classSymbol.exists && repOf(tpt.tpe) == Obj => isInstance(tpt.tpe.classSymbol, tr(qual.get)) case _ => seq(Seq(tr(qual.get)), unknown(rep)) }
