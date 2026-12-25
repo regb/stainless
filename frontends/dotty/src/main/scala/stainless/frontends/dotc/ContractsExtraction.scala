@@ -87,7 +87,10 @@ class ContractsExtraction(inoxCtx: inox.Context)(using override val dottyCtx: Do
     topLevelClasses.filter(td => ContractsExtraction.isModel(td.symbol) && !td.symbol.is(ModuleClass)).foreach { td =>
       // The compiler adds `js.Object` to the parents of what extends a JavaScript trait
       val parents = td.symbol.info.parents.map(_.typeSymbol).filter(_ != defn.ObjectClass)
-      val target = parents.find(nameOf(_) != "scala.scalajs.js.Object").orElse(parents.headOption).getOrElse(modelError(td, "it has to extend the class that it is about"))
+      // A final or sealed class can't be extended: it is the self type
+      val self = Option(td.symbol.asClass.givenSelfType).filter(_.exists).map(_.classSymbol).filter(_.exists)
+      val target = parents.find(nameOf(_) != "scala.scalajs.js.Object").orElse(parents.headOption).orElse(self)
+        .getOrElse(modelError(td, "it has to extend the class that it is about, or to have it as its self type"))
       if (!td.symbol.is(Trait)) modelError(td, "it has to be a trait")
       if (res.contains(target)) modelError(td, s"${target.name.show} has another model")
       res(target) = td.symbol
