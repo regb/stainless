@@ -921,8 +921,12 @@ class ContractsExtraction(inoxCtx: inox.Context)(using override val dottyCtx: Do
     val number = modules.getOrElseUpdate(if (sym.is(ModuleVal)) sym.moduleClass else sym, modules.size)
     apply(function(sym, "object_" + sym.name.show, Seq.empty, Obj)((_, res) =>
       same(apply(objectNumber, Seq(res)), xt.IntegerLiteral(number).setPos(pos)) +: (
-        if (nameOf(sym) == "scala.None") Seq(xt.Not(isDefined(res)).setPos(pos)) else Seq.empty)), Seq.empty)
+        if (nameOf(sym) == "scala.None") Seq(xt.Not(isDefined(res)).setPos(pos))
+        else if (isNil(sym)) Seq(same(length(res), int(0)))
+        else Seq.empty)), Seq.empty)
   }
+
+  private def isNil(sym: Symbol): Boolean = nameOf(sym) == "scala.collection.immutable.Nil"
 
   private def thisValue(cls0: Symbol)(using env: Env, pos: SourcePosition): xt.Expr = {
     val cls = modelTraits.collectFirst { case (target, `cls0`) => target }.getOrElse(cls0)
@@ -1136,6 +1140,14 @@ class ContractsExtraction(inoxCtx: inox.Context)(using override val dottyCtx: Do
   /** The methods of the collections that change none. */
   private val readers = Set("size", "length", "isEmpty", "nonEmpty", "apply", "contains", "head", "last", "headOption", "lastOption",
     "get", "indexWhere", "indexOf", "lastIndexWhere", "lastIndexOf", "exists", "forall", "find", "foreach", "indices")
+
+  /** The methods of the collections that keep the elements they are given, and run nothing of them: these may be functions. */
+  private val storers = Set("::", ":+", "+:", "prepended", "appended", "updated", "+=", "addOne", "append", "prepend", "update")
+  private def stores(q: tpd.Tree, sym: Symbol): Boolean = isScala(sym) && storers(sym.name.decode.toString) && {
+    val t = q.tpe.widenExpr.widen
+    !t.derivesFrom(defn.ArrayClass) && storing.exists(t.derivesFrom(_))
+  }
+  private lazy val storing = Seq("scala.collection.immutable.Vector", "scala.collection.immutable.List", "scala.collection.mutable.ArrayBuffer").map(requiredClass(_))
 
   private def havocLocals(ts: Seq[tpd.Tree])(using env: Env, pos: SourcePosition): Seq[xt.Expr] =
     assigned(ts).toSeq.filter(s => env.vars.contains(s)).map(s => xt.Assignment(env.vars(s), anyValueOf(s)).setPos(pos))
@@ -1428,6 +1440,8 @@ class ContractsExtraction(inoxCtx: inox.Context)(using override val dottyCtx: Do
     // In a condition about this field
     else if (env.isSpec && q.forall(_.isInstanceOf[tpd.This]) && env.vals.contains(sym)) convert(env.vals(sym), field, rep)
     else if (isModuleRef(sym) && sym.isStatic) moduleValue(sym)
+    // `scala.Nil` is a value of its own
+    else if (isScala(sym) && !sym.is(Method) && isNil(sym.info.widen.classSymbol)) moduleValue(sym.info.widen.classSymbol)
     else if (sym.isStatic && q.forall(_.symbol.is(Package))) convert(unknown(field), field, rep)
     else if ((isProperty(sym) || isModelled(sym) && isVariable(sym)) && q.isDefined && (!env.isSpec || isPure(sym))) let("object", Obj, convert(tr(q.get), repOf(q.get.tpe), Obj)) { obj =>
       if (isPure(sym)) applyPure(sym, obj, Nil, rep)
@@ -2273,13 +2287,16 @@ class ContractsExtraction(inoxCtx: inox.Context)(using override val dottyCtx: Do
             if (isQuiet(sym)) newContents()
             // The code of the functions that are literals was extracted above, if they are only called before the method returns
             else if (isScala(sym) && !qual.exists(q => !q.isType && isCode(q.tpe, sym.name.toString)) &&
-                !args.zipWithIndex.exists((a, i) => isCode(a.tpe) && !(immediate && Function.unapply(a).isDefined) || types.lift(i).exists(isByName) && !immediate))
+                !args.zipWithIndex.exists((a, i) => isCode(a.tpe) && !(immediate && Function.unapply(a).isDefined) || types.lift(i).exists(isByName) && !immediate) ||
+                qual.exists(stores(_, sym)))
               if (readers(name) || isInit) Nil else newContents()
+            else if (isInit && sym.isPrimaryConstructor && isQuietClass(sym.owner)) newContents()
             else unknownCode()
           val res = unknown(result, sym.name.decode.show)
           val post = if (!sym.exists || isInit && !isModelled(sym)) Nil else ensures(sym, vs, res, ctx).flatten
           val lengths =
             if (rep != Obj || result != Obj || !sym.exists) Nil
+            else if (isScala(sym) && name == "empty") createdLength(t).map(same(length(res), _)).toSeq
             else if (isScala(sym) && hasFixedLength(t.tpe) && args.nonEmpty && repOf(args.head.tpe) == xt.Int32Type() && args.size <= 3 &&
                 (isInit && sym.owner == defn.ArrayClass || sym.owner.is(ModuleClass) && Set("fill", "tabulate", "ofDim")(name)))
               Seq(same(length(res), xt.IfExpr(xt.LessThan(vs.head, int(0)).setPos(pos), int(0), vs.head).setPos(pos)))
@@ -2330,7 +2347,7 @@ class ContractsExtraction(inoxCtx: inox.Context)(using override val dottyCtx: Do
   private def isQuiet(t: tpd.Tree, within: Symbol): Boolean = !t.existsSubTree {
     case Trees.Assign(lhs, _) => !lhs.symbol.owner.isTerm || within.exists && !lhs.symbol.ownersIterator.contains(within)
     case Function(_, _) => false // its body is part of the tree
-    case n: tpd.New => !(isScala(n.tpe.typeSymbol) || isPlainCaseClass(n.tpe.typeSymbol))
+    case n: tpd.New => !(isScala(n.tpe.typeSymbol) || isPlainCaseClass(n.tpe.typeSymbol) || isQuietClass(n.tpe.typeSymbol))
     case s: (tpd.Ident | tpd.Select) if s.symbol.exists && s.symbol.is(Lazy) && !s.symbol.is(Module) => !isScala(s.symbol)
     case s: (tpd.Ident | tpd.Select) if s.symbol.exists && s.symbol.is(Method) && !s.symbol.isConstructor =>
       val m = s.symbol
@@ -2347,6 +2364,23 @@ class ContractsExtraction(inoxCtx: inox.Context)(using override val dottyCtx: Do
       case _ => false
     } && impl.parents.forall(p => isScala(p.tpe.typeSymbol) || p.tpe.typeSymbol == defn.ObjectClass || nameOf(p.tpe.typeSymbol) == "java.io.Serializable")
     case _ => false
+  })
+
+  private val quietClasses = LinkedHashMap.empty[Symbol, Boolean]
+
+  /** Whether creating an instance of the class `cls` can't change the variable of another object, as `isQuiet` for a method. */
+  private def isQuietClass(cls: Symbol): Boolean = cls.isClass && quietClasses.getOrElse(cls, {
+    quietClasses(cls) = false
+    quietClasses(cls) = !isScala(cls) && !cls.primaryConstructor.info.paramInfoss.flatten.exists(isByName) && (definitionOf(cls) match {
+      case Some(Trees.TypeDef(_, impl: tpd.Template)) =>
+        impl.parents.forall(p => p.tpe.typeSymbol == defn.ObjectClass || nameOf(p.tpe.typeSymbol) == "java.io.Serializable") && impl.body.forall {
+          case _: tpd.DefDef | _: tpd.TypeDef => true
+          case vd: tpd.ValDef => vd.symbol.is(Lazy) || isQuiet(vd.rhs, NoSymbol)
+          case t => isQuiet(t, NoSymbol)
+        }
+      case _ => false
+    })
+    quietClasses(cls)
   })
 
   private val getting = LinkedHashSet.empty[Symbol]

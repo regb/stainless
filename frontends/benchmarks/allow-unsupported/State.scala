@@ -415,3 +415,33 @@ final class Checked(var n: Int) {
   scala.Predef.require(n > 0)
   def bad(): Unit = assert(n > 0)
 }
+
+/** A list of functions that is empty once it is closed: they are only kept, so none of them can close it, except when they run. */
+final class Actions {
+  private var open = true
+  private var actions: List[() => Unit] = Nil
+  require(open || actions.isEmpty)
+
+  def add(action: () => Unit): Unit = if (open) actions = action :: actions
+  def badAdd(action: () => Unit): Unit = { action(); actions = action :: actions }
+  def clear(): Unit = actions = Nil
+  def drop(): Unit = actions = List.empty
+  def badKept(): Unit = open = false
+  def close(): Unit = { require(actions.isEmpty); open = false }
+  def run(): Unit = while (actions.nonEmpty) {
+    val action = actions.head
+    actions = actions.tail
+    action()
+  }
+  def badClose(): Unit = { val all = actions; actions = Nil; all.foreach(_()); close() }
+  def goodClose(): Unit = { while (actions.nonEmpty) run(); close() }
+}
+
+/** Creating an object that only has values of its own changes no other one. */
+final class Plain(val name: String) { private val names = scala.collection.mutable.ArrayBuffer.empty[String]; private var next: Plain = null }
+final class Loud(listener: Listener) { listener.changed() }
+final class Counts(listener: Listener) {
+  private var n = 0
+  def plain(): Unit = { n = 1; new Plain("a"); assert(n == 1) }
+  def badLoud(): Unit = { n = 1; new Loud(listener); assert(n == 1) }
+}
