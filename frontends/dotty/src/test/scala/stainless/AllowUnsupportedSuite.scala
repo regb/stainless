@@ -74,7 +74,7 @@ class AllowUnsupportedSuite extends AnyFunSuite {
   test("what depends on the state is proved, except in the methods whose name starts with `bad`") {
     // The native Z3 may have been built without floating-point numbers
     val stats = verifyWith("smt-z3", Seq("frontends/benchmarks/allow-unsupported/State.scala")).stats
-    assert(stats.total == 270 && stats.valid == 175 && stats.invalid == 95)
+    assert(stats.total == 291 && stats.valid == 192 && stats.invalid == 99)
   }
 
   test("an unknown call may change what is shared with a closure") {
