@@ -123,6 +123,27 @@ class AllowUnsupportedSuite extends AnyFunSuite {
     assert(stats.valid == 1 && stats.invalid == 2)
   }
 
+  test("an invariant may mention a fact that never changes: a final method that is pure and extern") {
+    def program(annotations: String) = s"""import stainless.annotation.*
+      |import stainless.lang.*
+      |import stainless.lang.StaticChecks.*
+      |object Store { $annotations def wasPut(name: String, value: Int): Boolean = true }
+      |trait Store { def put(name: String, value: Int): Unit = { AbstractMethodBody[Unit]() }.ensuring(_ => Store.wasPut(name, value)) }
+      |class Test(store: Store) {
+      |  private var best = 0
+      |  require(best == 0 || Store.wasPut("best", best))
+      |  def saved(n: Int): Unit = { store.put("best", n); best = n }
+      |  def notSaved(n: Int): Unit = { best = n }
+      |  def otherName(n: Int): Unit = { store.put("other", n); best = n }
+      |  def otherValue(n: Int): Unit = { store.put("best", 7); best = n }
+      |}"""
+    val stats = verify(program("@pure @extern")).stats
+    assert(stats.total == 9 && stats.invalid == 3)
+    // It may change if it is not pure: no invariant can mention it
+    val changing = verify(program("@extern")).stats
+    assert(changing.total == 9 && changing.invalid == 5)
+  }
+
   test("a division is checked in a method that has no contract") {
     val stats = verify("class Test(use: Int => Unit) { private var unsupported = 0; def half(n: Int, by: Int): Unit = use(n % by) }").stats
     assert(stats.total == 1 && stats.invalid == 1)

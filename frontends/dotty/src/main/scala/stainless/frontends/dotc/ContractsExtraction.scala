@@ -687,9 +687,11 @@ class ContractsExtraction(inoxCtx: inox.Context)(using override val dottyCtx: Do
   /** Whether the result of the pure method `sym` may differ later, for instance in the next frame of a game. */
   private def hasEpoch(sym: Symbol): Boolean = !isStable(sym) && !isTimeless(sym) && !isConstant(sym)
 
-  /** The model of a library says `@pure` for what never changes, and `@stable` for the rest. */
+  /** The model of a library says `@pure` for what never changes, and `@stable` for the rest. A final method that is
+    * `@pure` and `@extern` never changes either: its body is not looked at, so nothing else would tell. */
   private def isConstant(sym: Symbol): Boolean =
-    (sym +: sym.allOverriddenSymbols.toList).exists(s => isModelled(s) && annotationsOf(s, "pure").nonEmpty)
+    (sym +: sym.allOverriddenSymbols.toList).exists(s => isModelled(s) && annotationsOf(s, "pure").nonEmpty) ||
+      isFinal(sym) && Seq("pure", "extern").forall(annotationsOf(sym, _).nonEmpty)
 
   private def anyEpoch(sym: Symbol): Option[xt.Expr] = Option.when(hasEpoch(sym))(xt.ValDef.fresh("epoch", Obj).toVariable)
 
