@@ -84,7 +84,8 @@ class OperandHoisting(override val s: Trees)(override val t: s.type)(using overr
 
         case call @ (_: FunctionInvocation | _: ApplyLetRec) if needsArgumentBindings(call) =>
           val Operator(args, rebuild) = call: @unchecked
-          val hoistedArgs = args.map(hoistArgument)
+          val hasEffect = args.exists(exprOps.hasEffect)
+          val hoistedArgs = args.map(hoistArgument(_, hasEffect))
 
           Hoisted(hoistedArgs.flatMap(_.bindings), rebuild(hoistedArgs.map(_.expr)).copiedFrom(call))
 
@@ -241,10 +242,14 @@ class OperandHoisting(override val s: Trees)(override val t: s.type)(using overr
         args.exists(arg => symbols.isMutableType(arg.getType) || exprOps.hasEffect(arg))
       }
 
-      /** The argument `argument`, bound unless it is of mutable type or immutable. */
-      private def hoistArgument(argument: Expr): Hoisted = {
+      /** The argument `argument`, bound unless it is of mutable type or immutable.
+       *
+       * What an argument of mutable type names is bound before the call, to stay in scope while the callee uses the object. It is
+       * bound inside the argument instead when an argument of the call has an effect, which must not move across the others.
+       */
+      private def hoistArgument(argument: Expr, hasEffect: Boolean): Hoisted = {
         if (symbols.isMutableType(argument.getType)) {
-          return Hoisted(Seq.empty, transform(argument))
+          return if (hasEffect) Hoisted(Seq.empty, transform(argument)) else hoist(argument)
         }
 
         bindUnlessImmutable(argument, "argument")

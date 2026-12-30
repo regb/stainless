@@ -104,4 +104,25 @@ class AssignmentRewriteSuite extends AnyFunSuite {
 
     rewriter.extract(hoisting.extract(NoSymbols.withFunctions(Seq(fd)))._1)
   }
+
+  test("The bindings of a row read through a var index enclose the call that takes the row") {
+    val (bindings, body) = peel(hoisting.hoistBody(FunctionInvocation(FreshIdentifier("f"), Seq.empty, Seq(ArraySelect(a, i)))))
+
+    assert(bindings.map(_._2) == Seq(a, i))
+    assert(body match {
+      case FunctionInvocation(_, _, Seq(ArraySelect(_: Variable, _: Variable))) => true
+      case _ => false
+    }, body)
+  }
+
+  test("The bindings of a row stay inside the argument when an argument has an effect") {
+    val index = Block(Seq(Assignment(j, Int32Literal(1))), Int32Literal(0))
+    val (bindings, body) = peel(hoisting.hoistBody(FunctionInvocation(FreshIdentifier("f"), Seq.empty, Seq(ArraySelect(a, j), ArraySelect(a, index)))))
+
+    assert(bindings.isEmpty)
+    assert(body match {
+      case FunctionInvocation(_, _, Seq(_: Let, _: Let)) => true
+      case _ => false
+    }, body)
+  }
 }
